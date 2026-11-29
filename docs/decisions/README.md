@@ -186,3 +186,9 @@
   equal-team placement rule (parallel TFFA when on, main only otherwise), the
   realization/capacity fallback and the one studied difference from the
   requested 19-player example.
+- `0031-instance-local-team-notices.md` — the stock `BroadcastTeamChange`
+  centre print (`X joined the red/blue team`, `joined the spectators`,
+  `joined the battle`) is scoped to the joining player's instance while
+  parallel matches run: the subject is captured around the pristine `SetTeam`
+  call and the connect forward, and the `G_SEND_SERVER_COMMAND` trap fans the
+  `cp` out to that match's viewers instead of the whole server.

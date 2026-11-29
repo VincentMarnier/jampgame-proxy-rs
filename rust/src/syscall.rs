@@ -303,6 +303,13 @@ pub unsafe extern "C" fn jampgame_syscall_forward(
                 if crate::demo::recorder::capture_scoreboard_command(a0, text.to_bytes()) {
                     return 0;
                 }
+                // Stock team-change notice (`BroadcastTeamChange`,
+                // `g_cmds.c:579-627`): a `cp` broadcast emitted for a client is
+                // delivered only to that client's own match (D-031), so players
+                // in another match are not told that someone joined one.
+                if crate::instances::fan_out_team_notice(text, a0) {
+                    return 0;
+                }
                 // Silent mute (`proxy_sv_muteMode 2`): the muted client's text
                 // chat was forwarded so the game would echo it back to them,
                 // but only the speaker may receive it. Screened on bytes for

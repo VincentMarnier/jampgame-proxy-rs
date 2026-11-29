@@ -652,7 +652,12 @@ pub unsafe extern "C" fn set_team(ent: usize, s: *const c_char) {
     };
     // SAFETY: trampoline attached at GAME_INIT.
     let original = original_call(game_hook_original_set_team);
+    // The pristine body broadcasts its team change to every client
+    // (`BroadcastTeamChange`); scope it to this player so the trap can keep the
+    // notice inside their match (D-031).
+    let notice = tffa::begin_team_notice(ent_client_num(ent));
     unsafe { original(ent, s) };
+    tffa::end_team_notice(notice);
     if let Some(old_team) = old_team {
         note_team_join(ent, old_team);
         if observe_tffa {

@@ -1035,10 +1035,13 @@ viewer's own match. Global chat is server-wide; team chat (`say_team`) stays
 inside its own match, so blue in main cannot talk to blue in a created match.
 Spectator chat is the exception: every spectator is on the same team, so a
 spectator's `say_team` reaches the spectators of every match (how people
-watching different games talk to each other). Every match shares the
-server's own `fraglimit` independently (the global team scores are kept
-neutralised so the pristine win check never fires early); when a match hits
-it, the match keeps playing for one second with its damage void — the base
+watching different games talk to each other). The stock join notice
+(`X joined the red team`, a big centre print) stays inside the match it
+announces too: joining another match does not interrupt yours, while your own
+match still sees its players join, leave to spectator and come back. Every
+match shares the server's own `fraglimit` independently (the global team scores
+are kept neutralised so the pristine win check never fires early); when a match
+hits it, the match keeps playing for one second with its damage void — the base
 game's fraglimit delay, so the last kill is not followed by an instant
 teleport — and then its members are moved to spectator and may join another
 match. The finished match remembers its group (who played and for which team):

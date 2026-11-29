@@ -241,7 +241,15 @@ pub unsafe extern "C" fn vmMain(
                     ),
                 );
             }
-            forward(command, &args)
+            // The pristine `ClientConnect` seeds a first-time team
+            // (`G_InitSessionData`) and re-announces the carried team on every
+            // reconnect (`BroadcastTeamChange`), both as one server-wide `cp`.
+            // Scope it to the connecting client so the notice stays inside
+            // their match (D-031).
+            let notice = tffa::begin_team_notice(a0);
+            let response = forward(command, &args);
+            tffa::end_team_notice(notice);
+            response
         }
         GAME_CLIENT_DISCONNECT => {
             // Per-client bookkeeping, not a feature: keep mirroring the client

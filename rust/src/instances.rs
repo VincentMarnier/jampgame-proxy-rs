@@ -23,21 +23,22 @@
 use core::ffi::c_int;
 
 use crate::hooks::engine_sv::{read_i32, read_usize, write_i32, write_usize};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 use crate::sdk::{
     CONTENTS_TRIGGER, CS_CLIENT_DUELHEALTHS, CS_CLIENT_DUELISTS, CS_PLAYERS, CS_SCORES1,
     CS_SCORES2, ENTITYNUM_MAX_NORMAL, ET_EVENTS, ET_MOVER, ET_NPC, G_LINKENTITY, MAX_CLIENTS,
-    MAX_GENTITIES, MAX_NETNAME, OFFSET_GCLIENT_PS, OFFSET_GCLIENT_SESS, OFFSET_GENTITY_ACTIVATOR,
-    OFFSET_GENTITY_BLOCKED, OFFSET_GENTITY_CLIENT, OFFSET_GENTITY_ENEMY, OFFSET_GENTITY_GHOUL2,
-    OFFSET_GENTITY_INUSE, OFFSET_GENTITY_LAST_ENEMY, OFFSET_GENTITY_NEXT_TRAIN,
-    OFFSET_GENTITY_PARENT, OFFSET_GENTITY_PREV_TRAIN, OFFSET_GENTITY_R_CONTENTS,
-    OFFSET_GENTITY_R_LINKED, OFFSET_GENTITY_R_OWNER, OFFSET_GENTITY_REACHED,
-    OFFSET_GENTITY_S_ETYPE, OFFSET_GENTITY_S_NUMBER, OFFSET_GENTITY_TARGET,
+    MAX_GENTITIES, MAX_NETNAME, OFFSET_GCLIENT_PERS, OFFSET_GCLIENT_PS, OFFSET_GCLIENT_SESS,
+    OFFSET_GENTITY_ACTIVATOR, OFFSET_GENTITY_BLOCKED, OFFSET_GENTITY_CLIENT, OFFSET_GENTITY_ENEMY,
+    OFFSET_GENTITY_GHOUL2, OFFSET_GENTITY_INUSE, OFFSET_GENTITY_LAST_ENEMY,
+    OFFSET_GENTITY_NEXT_TRAIN, OFFSET_GENTITY_PARENT, OFFSET_GENTITY_PREV_TRAIN,
+    OFFSET_GENTITY_R_CONTENTS, OFFSET_GENTITY_R_LINKED, OFFSET_GENTITY_R_OWNER,
+    OFFSET_GENTITY_REACHED, OFFSET_GENTITY_S_ETYPE, OFFSET_GENTITY_S_NUMBER, OFFSET_GENTITY_TARGET,
     OFFSET_GENTITY_TARGET_ENT, OFFSET_GENTITY_TARGETNAME, OFFSET_GENTITY_TEAM,
     OFFSET_GENTITY_TEAMCHAIN, OFFSET_GENTITY_TEAMMASTER, OFFSET_GENTITY_THINK,
-    OFFSET_GENTITY_TOUCH, OFFSET_GENTITY_USE, OFFSET_PS_LEGS_FLIP, OFFSET_PS_TORSO_FLIP,
-    OFFSET_SESS_SESSION_TEAM, SIZEOF_GENTITY, TEAM_BLUE, TEAM_RED, TEAM_SPECTATOR,
+    OFFSET_GENTITY_TOUCH, OFFSET_GENTITY_USE, OFFSET_PERS_NETNAME, OFFSET_PS_LEGS_FLIP,
+    OFFSET_PS_TORSO_FLIP, OFFSET_SESS_SESSION_TEAM, SIZEOF_GENTITY, TEAM_BLUE, TEAM_RED,
+    TEAM_SPECTATOR,
 };
 use crate::state;
 
@@ -2193,6 +2194,136 @@ pub fn acting_scope() -> u8 {
     state::with_state(|s| s.tffa.acting_scope)
 }
 
+// ---------------------------------------------------------------------------
+// Stock team-change notice (`BroadcastTeamChange`)
+// ---------------------------------------------------------------------------
+
+/// Client whose stock team-change broadcast is in flight, or `-1`. The pristine
+/// `BroadcastTeamChange` (`g_cmds.c:579-627`) sends one `cp` centre print to
+/// **every** client; it is reached from `SetTeam` (`g_cmds.c:914`), from
+/// `G_InitSessionData` on a first-time connect (`g_session.c:199,221`) and from
+/// `ClientConnect` itself on every connect of a team player
+/// (`g_client.c:2347-2350`, the `map_restart` reconnect burst included). The
+/// `G_SEND_SERVER_COMMAND` trap reads this scope to deliver that line to the
+/// subject's own match instead of the whole server (D-031). Only the
+/// synchronous calls that can emit it are scoped.
+static TEAM_NOTICE_SUBJECT: AtomicI32 = AtomicI32::new(-1);
+
+/// Open the team-change notice scope for one call into game code (a pristine
+/// `SetTeam` body or the `ClientConnect` forward). Returns the previous value
+/// to hand back to [`end_team_notice`] (nesting-safe). A subject outside the
+/// client table keeps the enclosing scope.
+pub fn begin_team_notice(client_num: c_int) -> c_int {
+    if !(0..MAX_CLIENTS as c_int).contains(&client_num) {
+        return TEAM_NOTICE_SUBJECT.load(Ordering::Relaxed);
+    }
+    TEAM_NOTICE_SUBJECT.swap(client_num, Ordering::Relaxed)
+}
+
+/// Close a scope opened by [`begin_team_notice`].
+pub fn end_team_notice(previous: c_int) {
+    TEAM_NOTICE_SUBJECT.store(previous, Ordering::Relaxed);
+}
+
+/// Whether `command` is a centre print (`cp`), the command
+/// `BroadcastTeamChange` uses for the join notice.
+fn is_center_print(command: &[u8]) -> bool {
+    command.starts_with(b"cp \"")
+}
+
+/// Whether a centre print is `BroadcastTeamChange`'s own line for `netname`:
+/// the text must open with the subject's raw `pers.netname` (colour codes
+/// included) and the stock colour reset `S_COLOR_WHITE` + space
+/// (`g_cmds.c:589-596`). An empty netname still matches — `G_InitSessionData`
+/// broadcasts before `ClientUserinfoChanged` has written the name
+/// (`g_client.c:2301,2340`), so that first-time notice is nameless.
+fn notice_names(command: &[u8], netname: &[u8]) -> bool {
+    let Some(rest) = command.strip_prefix(b"cp \"") else {
+        return false;
+    };
+    rest.strip_prefix(netname)
+        .is_some_and(|tail| tail.starts_with(b"^7 "))
+}
+
+/// [`notice_names`] against the subject's live `pers.netname`. `false` when the
+/// world/client is not readable, so the caller keeps the stock broadcast.
+fn notice_names_subject(command: &[u8], subject: c_int) -> bool {
+    let g_entities = state::with_state(|s| s.located_game_data.g_entities);
+    if g_entities == 0 {
+        return false;
+    }
+    let ent = g_entities + subject as usize * SIZEOF_GENTITY;
+    // SAFETY: ent is inside the g_entities array.
+    let client = unsafe { read_usize(ent + OFFSET_GENTITY_CLIENT) };
+    if client == 0 {
+        return false;
+    }
+    // SAFETY: client is a valid gclient_t; netname is a NUL-terminated
+    // MAX_NETNAME field.
+    let netname = unsafe {
+        core::ffi::CStr::from_ptr(
+            (client + OFFSET_GCLIENT_PERS + OFFSET_PERS_NETNAME) as *const core::ffi::c_char,
+        )
+    }
+    .to_bytes();
+    notice_names(command, netname)
+}
+
+/// Whether a team-change notice may reach `viewer`: only when the viewer sees
+/// the subject's match (a follower adopts the followed player's match, see
+/// [`effective_match`]).
+fn team_notice_visible_in(subject_match: u8, viewer_match: u8) -> bool {
+    viewer_match == subject_match
+}
+
+/// Fan one stock team-change centre print out to the subject's own match.
+///
+/// Called from the `G_SEND_SERVER_COMMAND` trap for a broadcast (`recipient <
+/// 0`) issued while [`begin_team_notice`] was open. Returns true when the
+/// caller must swallow the broadcast: every viewer of the subject's match
+/// already got its own copy. Without a notice subject, outside instancing, or
+/// for any other command this is a no-op (false) and the stock broadcast keeps
+/// its full reach.
+pub fn fan_out_team_notice(command: &core::ffi::CStr, recipient: c_int) -> bool {
+    if recipient >= 0 {
+        return false;
+    }
+    // One atomic read on every broadcast server command; the state and text
+    // work below only runs while a team change is actually in flight.
+    let subject = TEAM_NOTICE_SUBJECT.load(Ordering::Relaxed);
+    if !(0..MAX_CLIENTS as c_int).contains(&subject) || !state::instances_enabled() {
+        return false;
+    }
+    // Byte-level: the notice carries the player's raw netname, which may be in
+    // any single-byte encoding.
+    let bytes = command.to_bytes();
+    if !is_center_print(bytes) {
+        return false;
+    }
+    // Only the stock line about this subject: another centre print fired inside
+    // the same call (a spawn point's `target_print`, say) keeps its full reach.
+    if !notice_names_subject(bytes, subject) {
+        return false;
+    }
+    let subject_match = client_match(subject);
+    let viewers: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS as c_int)
+            .filter(|v| s.clients[*v as usize].is_connected)
+            .collect()
+    });
+    // Follow-aware: `effective_match` takes the state lock itself, so it is
+    // resolved outside the census above (the notice is a rare event, one lock
+    // per connected client is fine).
+    for viewer in viewers {
+        if team_notice_visible_in(subject_match, effective_match(viewer)) {
+            // SAFETY: engine syscall registered; `command` is NUL-terminated
+            // and outlives the call.
+            unsafe { crate::syscall::send_server_command(viewer, command) };
+        }
+    }
+    true
+}
+
 /// Open the acting scope for one call the **engine** makes on behalf of a client
 /// (`vmMain`: `GAME_CLIENT_COMMAND`, `GAME_CLIENT_DISCONNECT`). The vmMain path
 /// carries only the client number — and the game's own `ClientCommand` /
@@ -2689,6 +2820,67 @@ pub fn broadcast_cs_players_slot(slot: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_team_change_notice_is_a_centre_print() {
+        assert!(is_center_print(b"cp \"P1^7 joined the red team.\n\""));
+        assert!(is_center_print(b"cp \"x\""));
+        // The connect console line is a `print`, not the big centre print.
+        assert!(!is_center_print(b"print \"P1^7 connected\n\""));
+        assert!(!is_center_print(b"cp"));
+        assert!(!is_center_print(b"cprint \"x\""));
+    }
+
+    #[test]
+    fn a_team_change_notice_names_its_subject() {
+        assert!(notice_names(b"cp \"P1^7 joined the red team.\n\"", b"P1"));
+        // Colour codes in the netname are part of the raw prefix.
+        assert!(notice_names(
+            b"cp \"^1D^7 joined the blue team.\n\"",
+            b"^1D"
+        ));
+        // A different centre print fired during the call is left alone.
+        assert!(!notice_names(b"cp \"Red team scores!\n\"", b"P1"));
+        // The stock format needs the colour reset and the space.
+        assert!(!notice_names(b"cp \"P1 joined?\"", b"P1"));
+        assert!(!notice_names(b"print \"P1^7 joined the red team.\"", b"P1"));
+        // `G_InitSessionData` runs before `ClientUserinfoChanged`: that
+        // first-time notice has no name yet and must still match.
+        assert!(notice_names(b"cp \"^7 joined the red team.\n\"", b""));
+    }
+
+    #[test]
+    fn a_team_change_notice_stays_inside_its_match() {
+        assert!(team_notice_visible_in(MAIN_MATCH, MAIN_MATCH));
+        assert!(team_notice_visible_in(3, 3));
+        // A viewer in another match is not told about the join.
+        assert!(!team_notice_visible_in(3, MAIN_MATCH));
+        assert!(!team_notice_visible_in(MAIN_MATCH, 3));
+        assert!(!team_notice_visible_in(3, 4));
+    }
+
+    #[test]
+    fn the_team_change_notice_scope_nests() {
+        let outer = begin_team_notice(4);
+        assert_eq!(TEAM_NOTICE_SUBJECT.load(Ordering::Relaxed), 4);
+        let inner = begin_team_notice(7);
+        assert_eq!(TEAM_NOTICE_SUBJECT.load(Ordering::Relaxed), 7);
+        end_team_notice(inner);
+        assert_eq!(TEAM_NOTICE_SUBJECT.load(Ordering::Relaxed), 4);
+        end_team_notice(outer);
+        assert_eq!(TEAM_NOTICE_SUBJECT.load(Ordering::Relaxed), -1);
+        // A subject outside the client table keeps the enclosing scope.
+        let previous = begin_team_notice(-1);
+        assert_eq!(TEAM_NOTICE_SUBJECT.load(Ordering::Relaxed), -1);
+        end_team_notice(previous);
+    }
+
+    #[test]
+    fn the_team_change_fan_out_leaves_addressed_commands_alone() {
+        // A `cp` addressed to one client (not a broadcast) is not this gate's
+        // business, whatever the notice scope says.
+        assert!(!fan_out_team_notice(c"cp \"x\"", 2));
+    }
 
     #[test]
     fn a_cs_players_name_is_kept_inside_max_netname() {

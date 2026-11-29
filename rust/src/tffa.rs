@@ -2285,8 +2285,12 @@ pub(crate) fn set_client_team(client_num: c_int, team: &CStr) -> bool {
     }
     let original: unsafe extern "C" fn(usize, *const c_char) =
         unsafe { core::mem::transmute(tramp) };
+    // Scope the team change to this player for the stock `BroadcastTeamChange`
+    // notice the pristine body emits (D-031).
+    let notice = begin_team_notice(client_num);
     // SAFETY: ent points into g_entities; `team` is a static C string.
     unsafe { original(ent, team.as_ptr()) };
+    end_team_notice(notice);
     true
 }
 
