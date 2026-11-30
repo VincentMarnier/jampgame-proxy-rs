@@ -192,8 +192,8 @@
   call and the connect forward, and the `G_SEND_SERVER_COMMAND` trap fans the
   `cp` out to that match's viewers instead of the whole server.
 - `0032-per-instance-limits.md` — per-match TFFA `fraglimit`/`timelimit`,
-  in-instance `rcon` and `callvote`, and per-instance `map_restart`: limits are
-  seeded from the server at creation, each match has its own clock, the
+  in-instance `rcon` and `callvote`, and per-instance `map_restart`: each match
+  has its own clock (the server-seeded defaults are superseded by D-035), the
   rcon sender's `effective_match` (or the voting match) is the only target, the
   stock vote box is driven per viewer, a local restart resets tallies,
   respawns players and rebuilds a created instance's world, and each viewer's
@@ -208,3 +208,8 @@
   `tffa_list` are removed, an instance is entered by following one of its
   players and typing `/team red|blue`, and `tffa_password <password>` registers
   the password a protected match's team join then uses.
+- `0035-tffa-ignores-global-limits.md` — parallel TFFA ignores the server
+  `fraglimit`/`timelimit`: the shared limit no longer ends the map (restarting
+  every instance) and no longer seeds a new match, which starts `0/0` and is
+  configured in-place (`rcon`/`callvote`/`proxy_sv_teamSizeRules`); the cvars
+  keep their value for when the feature is off.

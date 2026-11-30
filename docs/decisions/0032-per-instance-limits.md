@@ -12,6 +12,13 @@ machinery and the D-025 duel round clock.
 > (D-033). The per-instance restart described here is the restart that
 > intermission triggers; the "finished match" spectator/return-roster path is
 > legacy.
+>
+> **D-035 note (2026-12-01).** Rule 2 below ("a new TFFA starts with the
+> server's limits") and the server `timelimit`'s role as the global map
+> ceiling are superseded while parallel TFFA is on: the globals are ignored
+> (D-035). A new match starts `0/0` and is configured in-place; the server
+> limit no longer ends the map or forces sudden death. With the feature off
+> the original behaviour is unchanged.
 
 ## Context
 

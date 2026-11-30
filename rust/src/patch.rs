@@ -832,10 +832,10 @@ pub static ENGINE_HOOKS: [Hook; 24] = [
 /// `EV_SABER_BLOCK` and the wall-hit `EV_SABER_CLASHFLARE` are stamped with the
 /// acting player's instance; `TeamCount` so the game's auto team pick and its
 /// team-balance check census the joining client's own instance; `ScoreIsTied`
-/// so the pristine `CheckExitRules` defers the shared timelimit to the proxy's
-/// per-match sudden-death rule; `ClientSpawn` so spawn-point selection runs in
-/// the spawning player's instance and `SpotWouldTelefrag` only counts that
-/// instance's players).
+/// so the pristine `CheckExitRules` never ends the map on the server-wide
+/// `timelimit`/`fraglimit` that parallel TFFA ignores (D-035); `ClientSpawn`
+/// so spawn-point selection runs in the spawning player's instance and
+/// `SpotWouldTelefrag` only counts that instance's players).
 pub static GAME_HOOKS: [Hook; 25] = [
     Hook::new("G_Damage", crate::jampgame::FN_G_DAMAGE, true),
     Hook::new("player_die", crate::jampgame::FN_PLAYER_DIE, true),

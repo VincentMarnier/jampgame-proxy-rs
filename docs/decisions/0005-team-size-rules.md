@@ -4,8 +4,12 @@
 > longer writes the **global** `timelimit`/`fraglimit` cvars: each active match
 > follows the rule selected from **its own** roster and the values live in the
 > match (`TffaMatch::time_limit`/`frag_limit`), so different instances can play
-> different limits. The global map `timelimit` is left to the administrator and
-> remains the map ceiling. See D-005.6.
+> different limits. See D-005.6.
+>
+> **D-035 note (2026-12-01).** The global map `timelimit` is no longer a ceiling
+> in parallel-TFFA mode and no longer seeds a new match: the globals are
+> ignored entirely (D-035), so a match starts `0/0` and dropping below every
+> defined size restores `0/0`.
 
 Date: 2026-09-11. Status: accepted (user directive). Evidence: SDK
 `g_main.c:316-321` (cvar registration of `fraglimit`/`timelimit`/
@@ -135,8 +139,8 @@ match is reconciled against **its own** playing-client roster
 - a populated `N vs N` match selects the rule for `N` with the same downward
   fallback as D-005.3 and writes it to `TffaMatch::time_limit`/`frag_limit`;
 - dropping below every defined size restores that match's **creation**
-  defaults (`base_time_limit`/`base_frag_limit`, seeded from the server in
-  D-032), not a per-server captured base;
+  defaults (`base_time_limit`/`base_frag_limit`, `0/0` under parallel TFFA,
+  D-035), not a per-server captured base;
 - `capturelimit` is not applied in TFFA mode (`GT_TEAM` has no capture limit).
 
 The last rule applied to a match is remembered in `TffaMatch::team_rule`; the
@@ -151,11 +155,10 @@ re-pushes the per-viewer timer/limits (`CS_LEVEL_START_TIME`,
 `rcon timelimit`/`fraglimit` reply.
 
 Nothing global is written in TFFA mode: the administrator's own
-`timelimit`/`fraglimit` cvars (and `timelimit_expired`'s map ceiling, D-032)
-stay untouched, and a rule can no longer end the whole map. New matches still
-seed their per-match limits from those global cvars when created; the per-match
-reconciler then follows each roster from the next frame. Main is a match like
-any other and follows its own roster.
+`timelimit`/`fraglimit` cvars stay untouched (and ignored while the feature is
+on, D-035), and a rule can no longer end the whole map. New matches start
+`0/0` and the per-match reconciler follows each roster from the next frame.
+Main is a match like any other and follows its own roster.
 
 **Runtime observation (ad-hoc, 2026-11-30).** Six synthetic clients with
 `proxy_sv_teamSizeRules "1:5:50:0,2:9:90:0"`: main at 1 vs 1 and a created

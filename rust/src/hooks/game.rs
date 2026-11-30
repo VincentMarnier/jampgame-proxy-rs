@@ -1100,8 +1100,8 @@ pub fn print_tffa_match_stats_in(members: &[c_int], instance: Option<u8>) {
 /// `AddScore(gentity_t*, vec3_t, int)` wrapper: run the pristine body (keeps
 /// `PERS_SCORE`, warmup guard and `CalculateRanks`), then attribute the score
 /// to the scorer's match and neutralise the global `level.teamScores` bump so
-/// pristine `CheckExitRules` never ends the server early. Each match shares
-/// the server's own `fraglimit`, checked in `tffa::on_run_frame_post`.
+/// pristine `CheckExitRules` never ends the server early. Each match checks its
+/// own fraglimit in `tffa::on_run_frame_post` (D-032/D-035).
 ///
 /// `vec3_t` decays to `float*`, so the wrapper takes an origin pointer.
 ///
@@ -1143,7 +1143,9 @@ pub unsafe extern "C" fn add_score(ent: usize, origin: *const f32, score: c_int)
 /// race (SIGSEGV 139: our post-handler `SetTeam` then collides with the queued
 /// intermission). The proxy's own `on_run_frame_post` owns ALL fraglimit
 /// endings. Every other exit string (timelimit, capturelimit, duel) passes
-/// through untouched, so the global `timelimit` still ends the map.
+/// through untouched; the global `timelimit` never produces one under parallel
+/// TFFA because the `ScoreIsTied` detour short-circuits `CheckExitRules`
+/// (D-035).
 ///
 /// # Safety
 ///
@@ -1454,12 +1456,11 @@ pub unsafe extern "C" fn team_count(ignore_client_num: c_int, team: c_int) -> c_
 
 /// `qboolean ScoreIsTied(void)` wrapper (parallel TFFA): the pristine
 /// `CheckExitRules` consults it before the timelimit check, so answering
-/// "tied" keeps the game module from ending the map on its own. TFFA owns the
-/// shared timelimit per match instead (`tffa::on_run_frame_post`): an untied
-/// match ends at the limit, a tied match keeps playing until a frag separates
-/// the teams, and the map enters the normal intermission once no tied match
-/// with players remains. This also skips the pristine global fraglimit exits,
-/// which the proxy owns per match for the same reason.
+/// "tied" keeps the game module from ending the map on its own. TFFA owns
+/// every match's clock instead (`tffa::on_run_frame_post`) and ignores the
+/// server-wide `timelimit`/`fraglimit` entirely (D-035). This also skips the
+/// pristine global fraglimit exits, which the proxy owns per match for the
+/// same reason.
 ///
 /// # Safety
 ///

@@ -12,11 +12,13 @@
 //! neutralised (see `on_add_score`) so pristine `CheckExitRules` never ends
 //! the server early, and the `scores` trap rewrite substitutes the per-player
 //! copies so alternative matches never show main-TFFA-era numbers. Every
-//! match carries its own fraglimit and time limit, seeded from the server's
-//! `fraglimit`/`timelimit` and changed in-place by an in-instance
-//! `rcon fraglimit`/`timelimit` or `callvote fraglimit`/`timelimit`
-//! (`map_restart` too) — D-032. The server `timelimit` stays the global map
-//! ceiling and, when it expires, still ends every untied match as before.
+//! match carries its own fraglimit and time limit, changed in-place by an
+//! in-instance `rcon fraglimit`/`timelimit` or `callvote
+//! fraglimit`/`timelimit` (`map_restart` too) — D-032. While parallel TFFA is
+//! on, the server's global `fraglimit`/`timelimit` are **ignored** (D-035):
+//! they neither seed a new match nor end the map, so a map-rotation
+//! `timelimit` cannot restart every instance at once. A match nobody
+//! configured runs unlimited (`0/0`).
 //!
 //! A match that reaches its limit enters its **own** intermission (D-033): it
 //! stays active with its final tallies and players, its players and watchers
@@ -233,17 +235,37 @@ fn start_clock(started_at: i32, populated: bool, now: i32) -> i32 {
     }
 }
 
-/// The `fraglimit`/`timelimit` a **new** TFFA inherits (D-032): the server's
-/// limits at creation, so a server that already runs `fraglimit 30` /
-/// `timelimit 15` behaves as before, and an unconfigured `0/0` server gives
-/// every match unlimited defaults until they are changed in-place.
-fn server_limits() -> (i32, i32) {
+/// The server's current `fraglimit`/`timelimit` (negatives clamped to 0).
+fn raw_server_limits() -> (i32, i32) {
     // SAFETY: engine syscall registered (GAME_INIT ran before any frame).
     unsafe {
         (
             crate::syscall::cvar_variable_integer_value(c"fraglimit").max(0),
             crate::syscall::cvar_variable_integer_value(c"timelimit").max(0),
         )
+    }
+}
+
+/// The `fraglimit`/`timelimit` a **new** TFFA inherits.
+///
+/// Outside parallel TFFA it is the server's limits at creation, so a server
+/// that already runs `fraglimit 30` / `timelimit 15` behaves as before. With
+/// the feature on (`GT_TEAM` + `proxy_parallel_tffas_enable`) the globals are
+/// ignored (D-035): a match starts unlimited (`0/0`) and its limits are set
+/// in-place with `rcon`/`callvote`/`proxy_sv_teamSizeRules`. This keeps a
+/// map-rotation `timelimit`/`fraglimit` from ending every instance.
+fn server_limits() -> (i32, i32) {
+    let (frag, time) = raw_server_limits();
+    inherited_limits(frag, time, enabled())
+}
+
+/// The inheritance rule of [`server_limits`], pure so it is unit-tested
+/// without an engine.
+fn inherited_limits(frag: i32, time: i32, parallel_tffa: bool) -> (i32, i32) {
+    if parallel_tffa {
+        (0, 0)
+    } else {
+        (frag.max(0), time.max(0))
     }
 }
 
@@ -823,10 +845,19 @@ pub fn reset_round(restart: bool) {
     // them (the lock is non-reentrant).
     let keep = restart && state::instances_enabled();
     let max = max_matches();
-    // A new round's defaults (D-032): main is re-created with the server's
-    // current limits; created matches carried across a `map_restart` keep
-    // their own.
+    // A new round's defaults (D-032/D-035): main is re-created with the
+    // match defaults; with parallel TFFA on those are `0/0` (the server's
+    // globals are ignored) and created matches carried across a `map_restart`
+    // keep their own.
     let (default_frag, default_time) = server_limits();
+    if enabled() {
+        let (global_frag, global_time) = raw_server_limits();
+        if global_frag != 0 || global_time != 0 {
+            eprintln!(
+                "----- proxy-rs: parallel TFFA ignores the server fraglimit ({global_frag}) / timelimit ({global_time}); each match owns its limits"
+            );
+        }
+    }
     let mut kept = false;
     state::with_state(|s| {
         kept = reset_round_state(&mut s.tffa, keep, max);
@@ -1318,12 +1349,25 @@ pub fn on_frame_start() {
     // mirror was just refreshed): dissolve every created match before the game
     // runs, so no frame plays with the isolation gates off while players are
     // still split across instances.
-    let turned_off = state::with_state(|s| {
+    //
+    // The reverse edge matters for D-035: main was seeded with the server's
+    // globals at `GAME_INIT` while the feature was off, and that seed must not
+    // time out main after the feature is switched on.
+    let (turned_off, turned_on) = state::with_state(|s| {
+        let was_on = s.tffa.enable_latched;
         let now_on = state::cvar_integer_in(s, CVAR_TFFA_ENABLE) != 0;
-        enable_turned_off(&mut s.tffa.enable_latched, now_on)
+        let off = enable_turned_off(&mut s.tffa.enable_latched, now_on);
+        let on = !was_on && now_on;
+        if on {
+            reset_main_limits_for_parallel_tffa(&mut s.tffa);
+        }
+        (off, on)
     });
     if turned_off {
         disable_parallel_tffa();
+    }
+    if turned_on {
+        push_time_to_instance(MAIN_MATCH);
     }
     // Closed instances give their clones back here, between game frames. Not
     // gated on `enabled()`: a disable queues its releases a moment before this
@@ -1347,6 +1391,26 @@ fn enable_turned_off(latched: &mut bool, now_on: bool) -> bool {
     let off = *latched && !now_on;
     *latched = now_on;
     off
+}
+
+/// `proxy_parallel_tffas_enable` was turned on mid-map: main becomes a parallel
+/// TFFA match, so the limits it was seeded with at `GAME_INIT` (the server's
+/// globals) no longer apply (D-035). No created match can exist here — a
+/// disable closes every one — so main is the only seed to drop. Pure so the
+/// mid-map edge is unit-tested.
+fn reset_main_limits_for_parallel_tffa(t: &mut state::TffaState) {
+    let m = &mut t.matches[MAIN_MATCH as usize];
+    m.frag_limit = 0;
+    m.time_limit = 0;
+    m.base_frag_limit = 0;
+    m.base_time_limit = 0;
+    // The whole-server rule path never wrote this (it writes the cvars), but a
+    // stale per-match rule from before a disable would look "already applied"
+    // and keep main at `0/0`; let the per-frame reconciler re-apply it.
+    m.team_rule = None;
+    // A pending end queued by the inherited limit is cancelled before it
+    // enters the damage-void window.
+    m.end_queued_at = 0;
 }
 
 /// The created matches an admin disable closes: every active one. Main (id 0)
@@ -1619,12 +1683,13 @@ fn restore_pristine_views(red: i32, blue: i32) {
 /// Whether the shared timelimit has expired, mirroring pristine
 /// `CheckExitRules` (`g_main.c:2664-2677`): `timelimit > 0`, not warmup, and
 /// `level.time - level.startTime >= timelimit * 60000`.
+///
+/// With parallel TFFA on the server timelimit is ignored (D-035): it neither
+/// caps the map nor forces matches to sudden death, because each match owns
+/// its clock (D-032).
 fn timelimit_expired() -> bool {
     // SAFETY: engine syscall registered.
     let minutes = unsafe { crate::syscall::cvar_variable_integer_value(c"timelimit") };
-    if minutes <= 0 {
-        return false;
-    }
     let level = crate::original::level_address();
     if level == 0 {
         return false;
@@ -1637,7 +1702,21 @@ fn timelimit_expired() -> bool {
             read_i32(level + crate::sdk::OFFSET_LEVEL_WARMUP_TIME),
         )
     };
-    if warmup != 0 {
+    global_timelimit_expired(minutes, time, start, warmup != 0, !enabled())
+}
+
+/// The pristine shared-timelimit rule of [`timelimit_expired`], pure so the
+/// "parallel TFFA ignores the global ceiling" rule is unit-tested without an
+/// engine. `globals_apply` is false when the server-wide limit does not govern
+/// the round (parallel TFFA on).
+fn global_timelimit_expired(
+    minutes: i32,
+    time: i32,
+    start: i32,
+    warmup: bool,
+    globals_apply: bool,
+) -> bool {
+    if !globals_apply || minutes <= 0 || warmup {
         return false;
     }
     // i64: a large admin `timelimit` must not wrap the multiplication.
@@ -1697,19 +1776,19 @@ fn any_match_ending(matches: &[state::TffaMatch]) -> bool {
     matches.iter().any(|m| m.ending())
 }
 
-/// Why an active match ends this frame: the shared fraglimit, or the shared
-/// timelimit once it expired **and the match is no longer tied**. A tied match
-/// keeps playing (per-match sudden death); it ends as soon as a frag makes the
-/// teams differ. `None` means it continues.
+/// Why an active match ends this frame: its own fraglimit, or its own clock
+/// once it expired **and the match is no longer tied**. A tied match keeps
+/// playing (per-match sudden death); it ends as soon as a frag makes the teams
+/// differ. `None` means it continues.
 fn match_finish_reason(
     red: i32,
     blue: i32,
     fraglimit: i32,
-    timelimit_expired: bool,
+    time_expired: bool,
 ) -> Option<&'static str> {
     if fraglimit_hit(red, blue, fraglimit) {
         Some("fraglimit")
-    } else if timelimit_expired && red != blue {
+    } else if time_expired && red != blue {
         Some("timelimit")
     } else {
         None
@@ -1719,7 +1798,9 @@ fn match_finish_reason(
 /// Whether any active match still needs the map: tied **and** with at least
 /// one playing client (a tied match left with spectators only can never
 /// untie). Once this is false after the timelimit, every game is over and the
-/// map restarts normally.
+/// map restarts normally. D-032 shared-ceiling helper; under D-035 the server
+/// timelimit never applies with parallel TFFA on, so nothing feeds it a
+/// non-zero limit any more.
 fn has_continuing_match(
     matches: &[state::TffaMatch; TOTAL_MATCH_SLOTS],
     client_match: &[u8; MAX_CLIENTS],
@@ -1860,6 +1941,8 @@ fn promote_into_main(
 /// A new TFFA may not be created once the shared timelimit expired: the map
 /// is winding down (untied matches are closed, a tied one is in sudden death)
 /// and must end, not grow a fresh game. Pure for the `cmd_create` test.
+/// Retained from D-032; under D-035 the shared limit never expires with
+/// parallel TFFA on, so creation is always allowed.
 fn create_allowed(timelimit_expired: bool) -> bool {
     !timelimit_expired
 }
@@ -1958,7 +2041,8 @@ fn match_label(identity: u8) -> String {
 /// whole (one intermission, every match intact) instead of ending match by
 /// match, which would move each instance's players to main as spectators
 /// before the final `scores` message and hand them main's board.
-/// Pure so the choice is unit-tested.
+/// Pure so the choice is unit-tested. Retained from D-032; D-035 stops the
+/// shared limit from ever expiring under parallel TFFA.
 fn map_ends_at_timelimit(
     limit_expired: bool,
     matches: &[state::TffaMatch; TOTAL_MATCH_SLOTS],
@@ -1981,7 +2065,9 @@ fn any_match_waiting(matches: &[state::TffaMatch], now: i32) -> bool {
 /// each result, print the per-instance end-game tables, then run the pristine
 /// intermission.
 ///
-/// Used when the timelimit expired with no tied match left to play. The
+/// Used when the timelimit expired with no tied match left to play. Under
+/// D-035 the server limit is ignored while parallel TFFA runs, so this is the
+/// retained D-032 path and no longer reached from `on_run_frame_post`. The
 /// per-match path (`move_match_to_spectator`) would deactivate each slot and
 /// move its players into main as spectators before `BeginIntermission` builds
 /// the final board, so every instance player would read main's scoreboard.
@@ -2036,18 +2122,17 @@ fn finish_map_keeping_matches(connected: &[bool; MAX_CLIENTS]) {
     crate::hooks::game::run_begin_intermission();
 }
 
-/// Per-frame: finish matches that hit the shared fraglimit, and — after the
-/// shared timelimit expires — every match that is not tied. A tied match keeps
-/// playing (per-match sudden death) until a frag separates the teams; once no
-/// active tied match with players is left, the whole map ends
-/// ([`finish_map_keeping_matches`]) and no instance player is moved out, so
-/// each of them keeps their own final scoreboard.
-/// While a tied match keeps the map alive, sub-match instances are announced to
-/// **everyone** with final teams/scores, members moved back to main as
-/// spectators, stats printed to members + spectators. When the main itself
-/// finishes, the lowest-id still-played TFFA becomes the new main; with no
-/// other active TFFA the map ends via pristine intermission (final scoreboard +
-/// standard stats for all).
+/// Per-frame: finish each match that hit its own fraglimit, or its own clock
+/// (D-032). A tied match keeps playing (per-match sudden death) until a frag
+/// separates the teams. The server-wide `timelimit`/`fraglimit` are ignored
+/// under parallel TFFA (D-035), so no shared limit ends the map.
+/// Sub-match instances are announced with final teams/scores, their members
+/// moved back to main as spectators, stats printed to members + spectators.
+/// When the main itself finishes, the lowest-id still-played TFFA becomes the
+/// new main; with no other active TFFA the map ends via pristine intermission
+/// (final scoreboard + standard stats for all). The retained D-032 shared-limit
+/// branches ([`finish_map_keeping_matches`]) are no longer reached because
+/// `timelimit_expired` is always false here.
 /// Runs after the frame is forwarded so scores from this frame are visible.
 pub fn on_run_frame_post() {
     // Make cgame load any player model its `CS_PLAYERS` correction deferred
@@ -2185,8 +2270,9 @@ pub fn on_run_frame_post() {
             push_time_to_instance(slot as u8);
         }
     }
-    // Per-match limits (D-032): each match's own fraglimit/time limit, with the
-    // server `timelimit` still acting as the global map ceiling.
+    // Per-match limits (D-032): each match's own fraglimit/time limit. With
+    // parallel TFFA on the server `timelimit` is ignored (D-035), so
+    // `limit_expired` only ever drives the whole-server path.
     let limit_expired = timelimit_expired();
     let any_limits = state::with_state(|s| {
         s.tffa
@@ -2258,7 +2344,8 @@ pub fn on_run_frame_post() {
     // instance with them (D-006.8) rather than dropping them into main.
     // An end-of-match window already running (`fraglimit`, or the timelimit
     // queue above) is served first — damage void, exactly like the pristine
-    // exit delay.
+    // exit delay. Retained from D-032: `limit_expired` is always false under
+    // D-035, so the server `timelimit` no longer ends the map.
     {
         let (matches, table) = state::with_state(|s| (s.tffa.matches, s.tffa.client_match));
         if map_ends_at_timelimit(limit_expired, &matches, &table, &playing) {
@@ -3554,7 +3641,8 @@ fn cmd_create(client_num: c_int) {
     // Once the shared timelimit expired the map is winding down: untied
     // matches are closed and a tied one is playing sudden death. Letting
     // someone open a fresh match would keep the map alive past the end; only
-    // the surviving match may finish.
+    // the surviving match may finish. Retained from D-032: under D-035 the
+    // shared limit never expires with parallel TFFA on, so this always allows.
     if !create_allowed(timelimit_expired()) {
         tell(
             client_num,
@@ -3566,7 +3654,9 @@ fn cmd_create(client_num: c_int) {
     // is non-reentrant — calling it inside the closure below deadlocks the
     // engine thread (the `tffa_create` server crash).
     let max = max_matches();
-    // A new match inherits the server's limits at creation (D-032).
+    // A new match inherits the server's limits at creation outside parallel
+    // TFFA; with the feature on they are ignored (D-035) and the match starts
+    // unlimited until configured in-place.
     let (default_frag, default_time) = server_limits();
     let id = state::with_state(|s| {
         select_create_slot(
@@ -3618,9 +3708,10 @@ fn cmd_create(client_num: c_int) {
         m.active = true;
         m.red = 0;
         m.blue = 0;
-        // The new match's own limits (D-032), seeded from the server; its
-        // clock starts with the first playing client. The bases are what the
-        // per-instance team-size rules restore once no rule applies (D-005).
+        // The new match's own limits, `0/0` under parallel TFFA (D-035) and
+        // the server values only if the feature were off; its clock starts
+        // with the first playing client. The bases are what the per-instance
+        // team-size rules restore once no rule applies (D-005).
         m.frag_limit = default_frag;
         m.time_limit = default_time;
         m.base_frag_limit = default_frag;
@@ -5387,6 +5478,37 @@ mod tests {
         assert!(fraglimit_hit(3, 10, 10));
         assert!(!fraglimit_hit(9, 9, 10));
         assert!(!fraglimit_hit(10, 10, 0));
+    }
+
+    /// D-035: with parallel TFFA on, a new match must not inherit the server's
+    /// `fraglimit`/`timelimit` (a map-rotation `timelimit 1` would otherwise
+    /// end every instance a minute in). With the feature off the old
+    /// inheritance (D-032) is unchanged.
+    #[test]
+    fn parallel_tffa_does_not_inherit_the_server_limits() {
+        assert_eq!(inherited_limits(30, 15, true), (0, 0));
+        assert_eq!(inherited_limits(1, 1, true), (0, 0));
+        assert_eq!(inherited_limits(30, 15, false), (30, 15));
+        // Negative values (a malformed cvar) clamp to "no limit".
+        assert_eq!(inherited_limits(-1, -2, false), (0, 0));
+    }
+
+    /// D-035: the server `timelimit` must never end the map (and so restart
+    /// every instance) while parallel TFFA is on. Matches still use their own
+    /// clock (`clock_expired`); this rule only covers the shared ceiling.
+    #[test]
+    fn parallel_tffa_ignores_the_global_timelimit_ceiling() {
+        // A `timelimit 1` server one minute into the map: the pristine rule
+        // would end the map when the globals apply.
+        assert!(global_timelimit_expired(1, 60_000, 0, false, true));
+        assert!(!global_timelimit_expired(1, 60_000, 0, false, false));
+        // Already-expired and just-before-expired boundaries are unchanged.
+        assert!(!global_timelimit_expired(1, 59_999, 0, false, true));
+        assert!(!global_timelimit_expired(1, 59_999, 0, false, false));
+        // No limit / warmup never expire, with or without the global rule.
+        assert!(!global_timelimit_expired(0, 600_000, 0, false, true));
+        assert!(!global_timelimit_expired(1, 60_000, 0, true, true));
+        assert!(!global_timelimit_expired(1, 60_000, 0, true, false));
     }
 
     /// D-032: a match's own clock only starts with play (never on creation)
@@ -7834,6 +7956,39 @@ mod tests {
         // A later re-enable/disable shuts down again.
         assert!(!enable_turned_off(&mut latched, true));
         assert!(enable_turned_off(&mut latched, false));
+    }
+
+    /// D-035 mid-map enable: main was seeded with the server's globals while
+    /// the feature was off; switching it on drops that seed (and any end it
+    /// queued) so main does not time out like the server ceiling did.
+    #[test]
+    fn enabling_parallel_tffa_drops_mains_inherited_limits() {
+        let mut t = state::TffaState::default();
+        let main = &mut t.matches[MAIN_MATCH as usize];
+        main.active = true;
+        main.frag_limit = 30;
+        main.time_limit = 15;
+        main.base_frag_limit = 30;
+        main.base_time_limit = 15;
+        main.end_queued_at = 12_345;
+        main.team_rule = Some(crate::rules::Rule {
+            size: 2,
+            time_limit: Some(5),
+            frag_limit: Some(50),
+            capture_limit: None,
+        });
+
+        reset_main_limits_for_parallel_tffa(&mut t);
+
+        let main = &t.matches[MAIN_MATCH as usize];
+        assert_eq!((main.frag_limit, main.time_limit), (0, 0));
+        assert_eq!((main.base_frag_limit, main.base_time_limit), (0, 0));
+        assert_eq!(main.end_queued_at, 0);
+        // A stale applied rule is cleared so the per-frame reconciler re-applies
+        // it instead of believing main already has it.
+        assert_eq!(main.team_rule, None);
+        // The slot itself stays the running main game.
+        assert!(main.active);
     }
 
     /// A disable closes every created match (active slots only) and leaves the

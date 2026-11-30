@@ -690,18 +690,19 @@ pub struct TffaMatch {
     pub active: bool,
     pub red: i32,
     pub blue: i32,
-    /// This match's own fraglimit (`0` = no fraglimit). Seeded from the
-    /// server's `fraglimit` when the match is created, then changed only by an
-    /// in-instance `rcon fraglimit`, a passed `callvote fraglimit`, or
-    /// `proxy_sv_teamSizeRules` (D-005 per-instance rules); `base_frag_limit`
-    /// keeps the creation default.
+    /// This match's own fraglimit (`0` = no fraglimit). While parallel TFFA is
+    /// on the server's global `fraglimit` is ignored (D-035), so a match starts
+    /// at `0` and changes only through an in-instance `rcon fraglimit`, a
+    /// passed `callvote fraglimit`, or `proxy_sv_teamSizeRules` (D-005
+    /// per-instance rules); `base_frag_limit` keeps the creation default.
     pub frag_limit: i32,
     /// This match's own time limit in minutes (`0` = no expiry; the clock still
-    /// runs for the HUD), seeded from the server's `timelimit` at creation
-    /// (D-032).
+    /// runs for the HUD). The server's global `timelimit` is ignored while
+    /// parallel TFFA is on (D-035), so a match starts at `0` (D-032).
     pub time_limit: i32,
     /// The match's limits at creation (the server's `fraglimit`/`timelimit`
-    /// then). `proxy_sv_teamSizeRules` restores these when its roster no longer
+    /// when the feature is off, `0/0` under parallel TFFA, D-035).
+    /// `proxy_sv_teamSizeRules` restores these when its roster no longer
     /// matches any rule (D-005).
     pub base_frag_limit: i32,
     pub base_time_limit: i32,

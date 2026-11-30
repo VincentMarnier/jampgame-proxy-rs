@@ -44,7 +44,7 @@ Project website: <https://vincentmarnier.github.io/jampgame-proxy-rs/>.
 | `proxy_sv_minJumpTime`                | 0       | minimum time (in ms) a player should be allowed to jump (anti low-jump scripting)               |
 | `proxy_sv_lockTeamsAfterXSecs`        | 0       | grace delay in seconds (`0` = off) before a TDM/CTF round's teams lock: teams stay open for that long; a join in an instance cancels its lock for the round, otherwise the even roster is capped at its size; with parallel TFFA every instance runs its own window (see [Team lock](#team-lock)) |
 | `proxy_sv_teamSizeRules`              | (empty) | per-team-size `timelimit`/`fraglimit`/`capturelimit` override, reconciled as the roster changes, independent of `proxy_sv_lockTeamsAfterXSecs` (see below); with parallel TFFA each match follows the rule for its own size (see [Per-team-size rules](#per-team-size-rules)) |
-| `proxy_parallel_tffas_enable`         | 0       | run parallel self-organized TFFA matches on one GT_TEAM map (`tffa_create`; enter another match by spectating one of its players and using `team red`/`team blue`, with `tffa_password` for a protected one); damage/scoreboard/visibility/sounds-and-effects/team chat isolated per match, global chat stays server-wide (see below); the pre-rename `proxy_tffa_enable` still works as an alias |
+| `proxy_parallel_tffas_enable`         | 0       | run parallel self-organized TFFA matches on one GT_TEAM map (`tffa_create`; enter another match by spectating one of its players and using `team red`/`team blue`, with `tffa_password` for a protected one); damage/scoreboard/visibility/sounds-and-effects/team chat isolated per match, global chat stays server-wide; the server's global `fraglimit`/`timelimit` are ignored, each match owns its limits (see below); the pre-rename `proxy_tffa_enable` still works as an alias |
 | `proxy_parallel_tffas_maxMatches`     | 8       | maximum parallel TFFA matches (alias `proxy_tffa_maxMatches`) |
 | `proxy_parallel_tffas_maxGroupSize`   | 12      | maximum players per TFFA match, both teams combined (alias `proxy_tffa_maxGroupSize`) |
 | `proxy_sv_coinflip`                   | 1       | allow the `/callvote coinflip` vote; when `0` the game rejects the unknown vote name and the join notice omits it |
@@ -995,9 +995,9 @@ the new limits (e.g. `TFFA 1: size rules updated (2 vs 2) - timelimit 9,
 fraglimit 90.`; `size rules cleared` when no rule applies);
 dropping below every defined size restores that match's limits from its
 creation. `capturelimit` does not apply to `GT_TEAM`. Nothing global is written
-while instancing is on, so the administrator's `timelimit` stays the map
-ceiling (D-032) and a rule no longer ends the whole map. With instancing off,
-or a gametype other than `GT_TEAM`, the original whole-server behaviour above
+while instancing is on: the server `timelimit`/`fraglimit` are ignored
+(D-035) and a rule no longer ends the whole map. With instancing off, or a
+gametype other than `GT_TEAM`, the original whole-server behaviour above
 applies.
 
 ### Parallel TFFA matches
@@ -1043,15 +1043,16 @@ watching different games talk to each other). The stock join notice
 (`X joined the red team`, a big centre print) stays inside the match it
 announces too: joining another match does not interrupt yours, while your own
 match still sees its players join, leave to spectator and come back. Each match
-has its own rules: a new match starts with the server's current `fraglimit` and
-`timelimit` (`0` = no limit) and its own clock, started by its first playing
-player — a main slot nobody plays in does not start it, and the clock runs
-whether or not a time limit is set, because it is also the time the client
-shows. An admin can change them
+has its own rules: the server's global `fraglimit`/`timelimit` are ignored
+while parallel TFFA is on (D-035), so a new match starts unlimited (`0/0`) with
+its own clock, started by its first playing player — a main slot nobody plays
+in does not start it, and the clock runs whether or not a time limit is set,
+because it is also the time the client shows. An admin can change them
 inside a match with `rcon fraglimit <n>`, `rcon timelimit <n>` or
 `rcon map_restart`; the command applies only to the match the admin is in or
-watching. From the server console those commands keep their global meaning
-(defaults for new matches, and the real map restart). Players can use
+watching. From the server console, `fraglimit`/`timelimit` still change the
+global cvars (which parallel TFFA ignores — useful when the feature is off),
+and `map_restart` is the real whole-map restart. Players can use
 `callvote fraglimit <n>`, `callvote timelimit <n>` and `callvote map_restart`:
 the stock vote box is shown only to that match's players and watchers, only
 their votes count (30 s window, a majority of the match's playing players —
@@ -1074,11 +1075,11 @@ items are rebuilt. The other matches are never affected. A match tied at its
 own time limit keeps playing (sudden death) until a frag separates the teams.
 The main slot is an instance too: it enters the same intermission and restarts
 itself (scores and respawn only — its world is the real map), so a
-fraglimit/timelimit on main no longer reloads the map. The server `timelimit`
-remains the global map ceiling: at the limit each match ends unless it is tied,
-and a tied match keeps playing (sudden death) until a frag separates the teams;
-when **no** tied match with players remains, the whole map ends (a real global
-intermission, every player's own final board, then the map restart).
+fraglimit/timelimit on main no longer reloads the map. The server's global
+`fraglimit`/`timelimit` are ignored while parallel TFFA is on (D-035): they
+never end the map, never push an untied match into sudden death and never give
+a match a limit. Only a match's own limit ends it; a real map change
+(`rcon map`/`nextmap` from the console) still rotates the map.
 A real `map_restart`/map change still keeps the matches open: every player
 reconnects into the match and team they were in (with its doors and triggers
 rebuilt) and the scores start from zero. A full map change starts everyone in
@@ -1090,7 +1091,7 @@ a join cancels only its own lock (see [Team lock](#team-lock)).
 follows each match's own team size: a rule for `N` applies to every populated
 `N vs N` match separately, so different instances can run different limits (see
 [Per-team-size rules](#per-team-size-rules)); it no longer writes the global
-limits, so it does not change the map ceiling.
+limits, which parallel TFFA ignores anyway (D-035).
 HUD team scores stay
 global (per-match HUD would need a client mod). Setting
 `proxy_parallel_tffas_enable` back to `0` closes every created match: its players are moved to spectator

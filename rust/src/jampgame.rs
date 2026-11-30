@@ -84,10 +84,9 @@ pub const FN_ADJUST_TOURNAMENT_SCORES: usize = 0x0008_6f44;
 /// `qboolean ScoreIsTied(void)` (nm `ScoreIsTied__Fv`, file offset `0x88a74`;
 /// prologue `55 8b ec 83 ec 08 89 75 fc`, 6 detour-safe bytes; the sole caller
 /// is `CheckExitRules` at `0x88bba`, R_386_PC32-verified). Hooked by the
-/// parallel-TFFA feature: the proxy owns the shared timelimit per match, so the
-/// wrapper answers "tied" under TFFA to keep the pristine `CheckExitRules`
-/// from ending the map before the proxy has ended the untied matches and let
-/// the tied ones play sudden death.
+/// parallel-TFFA feature: the wrapper answers "tied" under TFFA to keep the
+/// pristine `CheckExitRules` from ending the map on the server-wide
+/// `timelimit`/`fraglimit`, which parallel TFFA ignores (D-035).
 pub const FN_SCORE_IS_TIED: usize = 0x0008_8a74;
 /// `void WP_ForcePowersUpdate(gentity_t*, usercmd_t*)` (nm
 /// `WP_ForcePowersUpdate__FP9gentity_sP9usercmd_s`, file offset `0x18a554`;

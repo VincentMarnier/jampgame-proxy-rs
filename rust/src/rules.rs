@@ -283,8 +283,9 @@ fn decide_match(last: Option<Rule>, rules: &[Rule], red: i32, blue: i32) -> Matc
 /// rule selected for its own team size. A rule is applied only when the match's
 /// effective rule changes, so an in-match `rcon`/`callvote` limit survives a
 /// stable roster; dropping below every rule restores the match's creation
-/// defaults. Nothing global is written (the map keeps the administrator's own
-/// `timelimit`/`fraglimit`; D-005/D-032).
+/// defaults (unlimited under parallel TFFA, D-035). Nothing global is written;
+/// the global `timelimit`/`fraglimit` are ignored entirely while parallel TFFA
+/// is on (D-035).
 fn on_run_frame_instances(rules: &[Rule]) {
     let counts = tffa::match_team_counts();
     let mut applied: Vec<(u8, Rule, i32, i32)> = Vec::new();
