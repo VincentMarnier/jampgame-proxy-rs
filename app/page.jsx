@@ -31,9 +31,9 @@ const cvars = [
   ["proxy_sv_enableEndGameStats", "1", "Print personal / global / best-player stats tables at end of game", "stats"],
   ["proxy_sv_antiHpTeller", "0", "Prevent HP tellers usage", "gameplay"],
   ["proxy_sv_minJumpTime", "0", "Minimum time (ms) a player may jump (anti low-jump scripting)", "gameplay"],
-  ["proxy_sv_lockTeamsAfterXSecs", "0", "Grace delay in seconds before a round's teams lock (0 = off); teams stay open for that long, and a join in a match cancels its lock for the round", "teams"],
-  ["proxy_sv_teamSizeRules", "(empty)", "Per-team-size timelimit / fraglimit / capturelimit overrides, reconciled as the roster changes; per match under TFFA", "teams"],
-  ["proxy_parallel_tffas_enable", "0", "Run parallel self-organized TFFA matches on one GT_TEAM map: per-match world, teams, chat and scores; the pre-rename proxy_tffa_enable still works as an alias", "tffa"],
+  ["proxy_sv_lockTeamsAfterXSecs", "0", "Grace delay in seconds before a round's teams lock (0 = off); teams stay open for that long, each parallel match times its own window from its own start, and a join cancels only its lock", "teams"],
+  ["proxy_sv_teamSizeRules", "(empty)", "Per-team-size timelimit / fraglimit / capturelimit overrides, reconciled as the roster changes; under parallel TFFA each match follows the rule for its own roster and no global limit is written", "teams"],
+  ["proxy_parallel_tffas_enable", "0", "Run parallel self-organized TFFA matches on one GT_TEAM map: per-match world, teams, chat, scores, limits and clock; enter another match by following one of its players and joining a team; the pre-rename proxy_tffa_enable still works as an alias", "tffa"],
   ["proxy_parallel_tffas_maxMatches", "8", "Maximum parallel TFFA matches (alias proxy_tffa_maxMatches)", "tffa"],
   ["proxy_parallel_tffas_maxGroupSize", "12", "Maximum players per TFFA match, both teams combined (alias proxy_tffa_maxGroupSize)", "tffa"],
   ["proxy_sv_coinflip", "1", "Allow the /callvote coinflip vote; when 0 the game rejects the unknown vote name and the join notice omits it", "votes"],
@@ -90,9 +90,7 @@ const hardening = [
 
 const playerCommands = [
   "tffa_create [password]",
-  "tffa_join <id> [password]",
-  "tffa_join 0",
-  "tffa_list",
+  "tffa_password <password>",
   "callvote coinflip",
   "callvote shuffle <players per team>",
   "/ready",
@@ -308,9 +306,11 @@ export default function Home() {
               <b>Team control</b>
               <p>
                 <code>proxy_sv_lockTeamsAfterXSecs</code> keeps teams open for a
-                grace delay, then locks them at their current size (a join in a
-                match cancels its lock). <code>proxy_sv_teamSizeRules</code> sets
-                timelimit, fraglimit and capturelimit per roster size.
+                grace delay, then locks them at their current size; each
+                parallel match times its own window and a join cancels only its
+                lock. <code>proxy_sv_teamSizeRules</code> sets timelimit,
+                fraglimit and capturelimit per roster size, and under parallel
+                TFFA each match follows its own roster.
               </p>
             </li>
             <li>
@@ -429,8 +429,9 @@ export default function Home() {
                 <code>.dm_26</code> per instance from the followed player&apos;s
                 POV, and the proxy&apos;s own HTTP listener serves them at{" "}
                 <code>/demos</code> with each file&apos;s map, gametype, final
-                scores and duration. No fake client, no player-side recording,
-                and every demo cvar defaults to off.
+                scores and duration. A parallel match&apos;s stream keeps its own
+                timer and limits. No fake client, no player-side recording, and
+                every demo cvar defaults to off.
               </p>
             </li>
           </ul>
@@ -466,25 +467,28 @@ export default function Home() {
 
         {/* ---------- TFFA ---------- */}
         <section className="block" id="tffa" aria-labelledby="tffa-title">
-          <SectionHead id="tffa-title" eyebrow="Parallel play" title="TFFA: many matches, one map" lede="With proxy_parallel_tffas_enable 1 (GT_TEAM only), players run parallel matches on one map — separate teams, worlds, chat and scores. Passwords protect a match&apos;s teams without closing spectating." />
+          <SectionHead id="tffa-title" eyebrow="Parallel play" title="TFFA: many matches, one map" lede="With proxy_parallel_tffas_enable 1 (GT_TEAM only), players run parallel matches on one map — separate teams, worlds, chat and scores. Each match owns its limits and clock, and a password protects a match's teams without closing spectating." />
           <div className="lifecycle" aria-label="TFFA match lifecycle">
             <div><b><i>1</i>Create</b><code>tffa_create [password]</code> opens a match, joins its smaller side and protects its teams.</div>
-            <div><b><i>2</i>Join</b><code>tffa_join &lt;id&gt; [password]</code> switches mid-game; <code>tffa_join 0</code> returns to main. Without the password a protected match is spectate-only.</div>
-            <div><b><i>3</i>Fight</b>Damage, snapshots, world entities, spawns, items, sounds and effects, and the kill feed are isolated per match.</div>
-            <div><b><i>4</i>End</b>The fraglimit is shared, with the base game&apos;s one-second damage-void delay; tied matches at the timelimit play sudden death.</div>
+            <div><b><i>2</i>Join</b>Follow one of a match&apos;s players with the game&apos;s own <code>follow</code>/<code>follownext</code>, then type <code>/team red|blue</code> (or <code>team free</code>): you travel there as a spectator and take the team. Return to main the same way.</div>
+            <div><b><i>3</i>Play</b>Damage, snapshots, world entities, spawns, items, sounds and effects, and the kill feed are isolated per match. Each match has its own limits, clock, votes and team-change notices.</div>
+            <div><b><i>4</i>End</b>At its fraglimit or time limit a match plays one second with damage void, then enters its own intermission: its players and watchers see the final board and ready up with attack/use. Only that match restarts; the others never notice.</div>
           </div>
           <div className="hook-grid">
             <div className="hook-card"><b>Own world per match</b><p>Doors, plats, triggers and map items are duplicated; runtime spawns belong to their creator. Maps with NPC or vehicle actors take no parallel matches.</p></div>
+            <div className="hook-card"><b>Own rules per match</b><p>A new match seeds <code>fraglimit</code> and <code>timelimit</code> from the server and starts its clock with its first playing player. In-match <code>rcon</code> and <code>callvote</code> for those limits and <code>map_restart</code> apply only to that match; the server console keeps the global meaning.</p></div>
             <div className="hook-card"><b>Survives map_restart</b><p>Players return to their match and team, passwords included, with the world rebuilt and scores reset. A full map change starts everyone in main.</p></div>
             <div className="hook-card"><b>Closes cleanly</b><p>An emptied created match closes itself. <code>proxy_parallel_tffas_enable 0</code> moves created-match players to spectator with a message.</p></div>
           </div>
           <ul className="tight">
-            <li><code>tffa_create [password]</code> / <code>tffa_join &lt;id&gt; [password]</code> / <code>tffa_join 0</code> / <code>tffa_list</code> work while playing: travel puts you in spectator first, then you re-pick a team with <code>/team red|blue</code>. The pre-rename <code>proxy_tffa_*</code> cvars stay registered as aliases. All player commands are listed above.</li>
-            <li>Spectating a match and then typing <code>/team red|blue</code> joins <em>that</em> match, not the one you were assigned to; a protected match still answers with the <code>tffa_join &lt;id&gt; &lt;password&gt;</code> invite, and simply watching it stays open.</li>
-            <li>A password only gates joining a team — anyone can spectate without it, and <code>tffa_list</code> marks the match <code>[password]</code>. <code>tffa_join &lt;id&gt; &lt;password&gt;</code> unlocks a match you are already in, including one promoted to the main slot. Passwords are case-sensitive, up to 32 characters, and redacted from the log.</li>
-            <li>Auto team picks balance the match being joined; team lock and team-size rules use per-match rosters, and a rule applies only when every populated match is the same <code>N vs N</code>.</li>
-            <li>A match that hits the fraglimit plays one second with damage void, then moves its players to spectator and remembers its group for the next <code>map_restart</code>. A full map change drops it; the restart defers proxy pushes over frames so every client is retained.</li>
-            <li>Global chat is server-wide; team chat stays in its match, and spectator chat reaches the spectators of every match. The scoreboard groups other matches as spectators and takes the header and scores from your own match (HUD team scores stay global).</li>
+            <li><code>tffa_create [password]</code> opens a match and joins its smaller side; there is no match list or join command. To enter another match, follow one of its players and type <code>/team red|blue</code> — the move puts you in spectator first, then the team. To return to main, follow one of its players and join a team the same way. <code>tffa_create</code> works while playing, and the pre-rename <code>proxy_tffa_*</code> cvars stay registered as aliases. All player commands are listed above.</li>
+            <li>Following binds your membership: a spectator who follows a match&apos;s player belongs to that match, and keeps it if they stop following. A full, inactive or ending match can still be watched without joining it, so its playing-roster cap stays meaningful.</li>
+            <li>A password only gates joining a team — anyone can spectate without it. Register it once with <code>tffa_password &lt;password&gt;</code>, while following the match or inside it, and the next <code>/team red|blue</code> there uses it. Passwords are case-sensitive, up to 32 characters, and redacted from the log; a missing or wrong one is refused with a hint.</li>
+            <li>Each match&apos;s <code>fraglimit</code> and <code>timelimit</code> (<code>0</code> = no limit) run on its own clock. <code>rcon fraglimit|timelimit|map_restart</code> from an in-game admin, and <code>callvote fraglimit|timelimit|map_restart</code>, apply only to that match: the stock vote box reaches only its players and watchers, and only their votes count. The server <code>timelimit</code> remains the global map ceiling.</li>
+            <li>When a match ends, its own stock intermission opens: final board, READY markers, attack/use to ready (five-second minimum, exit when all are ready or ten seconds after the first). Only that match then restarts — tallies and clock reset, players respawn and a created match&apos;s doors and items are rebuilt. Main restarts the same way but keeps the real map world.</li>
+            <li>A match tied at its own time limit keeps playing (sudden death) until a frag separates the teams. When no tied match with players remains, the whole map ends: every player reads their own match&apos;s final board through a real global intermission, then the map restarts.</li>
+            <li><code>proxy_sv_lockTeamsAfterXSecs</code> runs per match, each timing its own window from its own start; a join cancels only its lock. <code>proxy_sv_teamSizeRules</code> follows each match&apos;s own roster, so different matches can run different limits, and no global limit is written.</li>
+            <li>Auto team picks balance the match being joined. Global chat is server-wide; team chat stays in its match, and spectator chat reaches the spectators of every match. The scoreboard groups other matches as spectators and takes the header and scores from your own match (HUD team scores stay global). Team-change notices stay inside the match they concern.</li>
             <li>Spawn points are shared, but occupancy is judged per match, so a match never drops players onto another match&apos;s bodies.</li>
           </ul>
         </section>
@@ -517,7 +521,7 @@ export default function Home() {
           <div className="lifecycle" aria-label="Server-side demo lifecycle">
             <div><b><i>1</i>Record</b>One <code>.dm_26</code> per instance: <code>main</code>, <code>tffaN</code> per parallel TFFA match, <code>duelN</code> per duel court. A segment rotates on map change, an empty instance, the size cap or a free-space pause.</div>
             <div><b><i>2</i>Follow</b>The POV is the lowest human player in the world, not a free camera; a player leaving or changing match switches the POV inside the same file.</div>
-            <div><b><i>3</i>Publish</b>The proxy hosts plain HTTP: <code>GET /demos</code> returns JSON with each file&apos;s map, gametype, final players and scores, team scores and duration; <code>GET /demos/&lt;file&gt;</code> downloads. The demo page URL is mentioned once in the join notice, and per-file links live only in the listing.</div>
+            <div><b><i>3</i>Publish</b>The proxy hosts plain HTTP: <code>GET /demos</code> returns JSON with each file&apos;s map, gametype, final players and scores, team scores and duration; <code>GET /demos/&lt;file&gt;</code> downloads. A TFFA stream also carries that match&apos;s timer and limits, so playback shows its clock and announcers. The demo page URL is mentioned once in the join notice, and per-file links live only in the listing.</div>
             <div><b><i>4</i>Keep</b>Retention deletes matching files older than 24 h at game boundaries; a 128 MB cap rotates segments, and recording pauses under 512 MB free.</div>
           </div>
           <div className="hook-grid">
@@ -530,6 +534,7 @@ export default function Home() {
             <li><code>proxy_sv_demoUrl</code> must be set from a config file, not typed at the console: the engine treats <code>//</code> as a comment. When empty, links use the listener&apos;s own <code>http://&lt;bind&gt;:&lt;port&gt;</code>.</li>
             <li>The HTTP API is plain HTTP with no built-in TLS or authentication; put a reverse proxy in front. Bind defaults to loopback, and with either download switch off the listener stops entirely — no route, no socket.</li>
             <li>Team chat, private tells and per-client prints are never recorded. RMG/terrain maps start no segment, and a player in a vehicle is skipped for those frames.</li>
+            <li>A parallel match&apos;s intermission is recorded inline, so its final board and local restart are in the file; the 3-second intermission tail applies to a real end of the map.</li>
             <li>Demo file URLs are never printed in game: the in-game <code>/demos</code> command and the end-of-game link block are gone. A first-time player gets the demo page URL once on join; a reconnect after a map change does not repeat it.</li>
             <li>Only finished files with the proxy&apos;s naming pattern are served; a segment still being written is <code>404</code>, and traversal or symlink escapes are rejected. With <code>sv_maxclients 32</code> there is no spare viewer slot, so the demo is a self-view.</li>
           </ul>
