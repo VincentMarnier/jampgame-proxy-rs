@@ -44,7 +44,7 @@ Project website: <https://vincentmarnier.github.io/jampgame-proxy-rs/>.
 | `proxy_sv_minJumpTime`                | 0       | minimum time (in ms) a player should be allowed to jump (anti low-jump scripting)               |
 | `proxy_sv_lockTeamsAfterXSecs`        | 0       | grace delay in seconds (`0` = off) before a TDM/CTF round's teams lock: teams stay open for that long; a join in an instance cancels its lock for the round, otherwise the even roster is capped at its size; with parallel TFFA every instance runs its own window (see [Team lock](#team-lock)) |
 | `proxy_sv_teamSizeRules`              | (empty) | per-team-size `timelimit`/`fraglimit`/`capturelimit` override, reconciled as the roster changes, independent of `proxy_sv_lockTeamsAfterXSecs` (see below); with parallel TFFA each match follows the rule for its own size (see [Per-team-size rules](#per-team-size-rules)) |
-| `proxy_parallel_tffas_enable`         | 0       | run parallel self-organized TFFA matches on one GT_TEAM map (`tffa_create`/`tffa_join`/`tffa_list`); damage/scoreboard/visibility/sounds-and-effects/team chat isolated per match, global chat stays server-wide (see below); the pre-rename `proxy_tffa_enable` still works as an alias |
+| `proxy_parallel_tffas_enable`         | 0       | run parallel self-organized TFFA matches on one GT_TEAM map (`tffa_create`; enter another match by spectating one of its players and using `team red`/`team blue`, with `tffa_password` for a protected one); damage/scoreboard/visibility/sounds-and-effects/team chat isolated per match, global chat stays server-wide (see below); the pre-rename `proxy_tffa_enable` still works as an alias |
 | `proxy_parallel_tffas_maxMatches`     | 8       | maximum parallel TFFA matches (alias `proxy_tffa_maxMatches`) |
 | `proxy_parallel_tffas_maxGroupSize`   | 12      | maximum players per TFFA match, both teams combined (alias `proxy_tffa_maxGroupSize`) |
 | `proxy_sv_coinflip`                   | 1       | allow the `/callvote coinflip` vote; when `0` the game rejects the unknown vote name and the join notice omits it |
@@ -109,8 +109,7 @@ only while its feature is enabled, and a closing rule.
 - `/ignore <player>` — hide that player's chat from you
 - `/unignore <player>` — show that player's chat again
 - `/tffa_create [password]` — open a parallel TFFA match
-- `/tffa_join <id> [password]` — join or unlock a parallel TFFA match
-- `/tffa_list` — list the parallel TFFA matches
+- `/tffa_password <password>` — set the password for a protected TFFA match
 - `/netStatus` — show every player's network status
 - `/callvote coinflip` — start a coin-flip vote
 
@@ -1005,35 +1004,31 @@ applies.
 
 With `proxy_parallel_tffas_enable 1` (GT_TEAM only), players self-organize into
 parallel matches on the same map: `tffa_create` opens a match, puts the
-creator on its smaller side (red when it is empty) and joins it,
-`tffa_join <id>` switches matches (`tffa_join 0` returns to the main
-game) and `tffa_list` shows them (with each match's `fl`/`tl` limits).
-`tffa_create <password>` opens a **password-protected** match,
-`tffa_join <id> <password>` joins one to play, and the same
-`tffa_join <id> <password>` unlocks the teams of a match you are already
-in — after a match was promoted into the main game, name its id from
-main (coming from another match, run `tffa_join 0` first). A password only
-gates joining a team (`/team red|blue`, `team free`): **anyone can
-spectate a protected match without it** — `tffa_join <id>` with no
-password puts you in it as a spectator, and `tffa_list` marks it with
-`[password]`. Passwords are case-sensitive, up to 32 characters, and are
-never written to the proxy log.
-These commands work while playing, not only from spectator: a travel command puts
-the player in the spectator team first (their character is killed), then
-switches the instance, so after `tffa_join` they re-pick a team with
-`/team red|blue`. A created match with nobody in game there (everyone left
-or went spectator) closes itself; the main game always stays. A
-command that names the instance the player is already in changes nothing
-(no needless death). Auto team picks (`team free`, the client's
+creator on its smaller side (red when it is empty) and joins it. There is no
+match list and no join command: to enter another match, spectate one of its
+players (the game's own `follow`/`follownext`) and type `/team red` or
+`/team blue` (or `team free`) — you are moved there as a spectator and put on
+the chosen team. To return to the main game, follow one of its players and
+join a team the same way.
+`tffa_create <password>` opens a **password-protected** match. A password only
+gates joining a team (`/team red|blue`, `team free`): **anyone can spectate a
+protected match without it**. A player who wants to play registers the
+password once with `tffa_password <password>` — before following the match's
+player or while spectating it — and their next `/team red|blue` there uses it.
+Passwords are case-sensitive, up to 32 characters, and are never written to
+the proxy log.
+`tffa_create` works while playing: it moves the player to spectator first
+(their character is killed), then opens and joins the match. A created match
+with nobody in game there (everyone left or went spectator) closes itself; the
+main game always stays. Auto team picks (`team free`, the client's
 auto-join, `g_teamAutoJoin`) balance the match being joined rather than
 the whole server, so one match's sides stay even.
 Spectating follows the same rule: a spectator who watches a player of another
 match (the game's own `follow`/`follownext`) and then types `/team red` or
 `/team blue` joins **that** match, not the one they were
 assigned to — they are moved there as a spectator first and then put on the
-chosen team. A password-protected match still answers with the
-`tffa_join <id> <password>` invite instead of fielding a team; spectating it
-stays open.
+chosen team. A password-protected match refuses the team join until its
+password is registered with `tffa_password`; spectating it stays open.
 Each match is isolated: cross-match damage is
 dropped, cross-match players (and their projectiles, sabers, kill feed, sounds
 and effects — including landing and splash puffs) are hidden from snapshots, and

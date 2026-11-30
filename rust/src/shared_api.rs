@@ -129,10 +129,9 @@ fn player_commands_for(
     if team {
         commands.push(("/tffa_create [password]", "open a parallel TFFA match"));
         commands.push((
-            "/tffa_join <id> [password]",
-            "join or unlock a parallel TFFA match",
+            "/tffa_password <password>",
+            "set the password for a protected TFFA match",
         ));
-        commands.push(("/tffa_list", "list the parallel TFFA matches"));
     }
     if net_status {
         commands.push(("/netStatus", "show every player's network status"));
@@ -1018,10 +1017,9 @@ mod tests {
                 ("/unignore <player>", "show that player's chat again"),
                 ("/tffa_create [password]", "open a parallel TFFA match"),
                 (
-                    "/tffa_join <id> [password]",
-                    "join or unlock a parallel TFFA match"
+                    "/tffa_password <password>",
+                    "set the password for a protected TFFA match"
                 ),
-                ("/tffa_list", "list the parallel TFFA matches"),
                 ("/netStatus", "show every player's network status"),
             ]
         );
@@ -1030,10 +1028,9 @@ mod tests {
             vec![
                 ("/tffa_create [password]", "open a parallel TFFA match"),
                 (
-                    "/tffa_join <id> [password]",
-                    "join or unlock a parallel TFFA match"
+                    "/tffa_password <password>",
+                    "set the password for a protected TFFA match"
                 ),
-                ("/tffa_list", "list the parallel TFFA matches"),
             ]
         );
         assert_eq!(

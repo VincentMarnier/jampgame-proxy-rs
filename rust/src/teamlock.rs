@@ -235,12 +235,11 @@ fn lock_after_grace() {
     let mut locked: Vec<(u8, i32, i32, i32, i32)> = Vec::new();
     state::with_state(|s| {
         let now = s.svs_time;
-        for id in 0..tffa::TOTAL_MATCH_SLOTS {
-            let start = s.team_lock.grace_start[id];
-            if start == 0 || s.team_lock.joined[id] {
+        for (id, start) in s.team_lock.grace_start.iter_mut().enumerate() {
+            if *start == 0 || s.team_lock.joined[id] {
                 continue;
             }
-            if !grace_due(now, start, delay) {
+            if !grace_due(now, *start, delay) {
                 continue;
             }
             let (red, blue) = counts[id];
@@ -249,7 +248,7 @@ fn lock_after_grace() {
                 red: red_max,
                 blue: blue_max,
             };
-            s.team_lock.grace_start[id] = 0;
+            *start = 0;
             locked.push((id as u8, red, blue, red_max, blue_max));
         }
     });

@@ -105,7 +105,8 @@ and the global `map_restart`/map change remain.
   dissolved.
 - A local restart requested while the **global** map intermission is running is
   dropped (the map is ending).
-- `tffa_list` marks a match `[intermission]`.
+- The match's intermission is not listed by a player command (`tffa_list` was
+  removed by D-034); players see the stock board and READY markers.
 
 ### D-033.5 — Legacy path
 

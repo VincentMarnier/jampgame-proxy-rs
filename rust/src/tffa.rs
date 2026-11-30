@@ -91,7 +91,7 @@ pub const TFFA_MATCH_CAP: usize = 8;
 /// Maximum length of a match password, in bytes. A password is one client
 /// command argument (`trap_Argv`); quoting it (`tffa_create "my pass"`) allows
 /// spaces, so the limit is on bytes, not words. Longer passwords are refused at
-/// `tffa_create`/`tffa_join` rather than truncated.
+/// `tffa_create`/`tffa_password` rather than truncated.
 pub const MAX_TFFA_PASSWORD: usize = 32;
 /// `scores ...` entries carry 14 ints each (`g_cmds.c:64-74`); the second
 /// int is `PERS_SCORE` (`g_cmds.c:65-66`).
@@ -106,19 +106,6 @@ const SCORE_ENTRY_SCORE: usize = 1;
 /// commands, team rules, passwords, promotion and team chat stay here.
 pub fn enabled() -> bool {
     state::team_mode()
-}
-
-/// Whether the match is inside its end-of-match delay: its outcome is decided
-/// (fraglimit hit or timelimit expired untied) but the pristine
-/// `LogExit` → `BeginIntermission` window has not elapsed. Damage involving its
-/// players is void until it ends (`END_DELAY_MS`).
-pub fn match_ending(match_id: u8) -> bool {
-    state::with_state(|s| {
-        s.tffa
-            .matches
-            .get(match_id as usize)
-            .is_some_and(|m| m.ending() || m.in_intermission())
-    })
 }
 
 /// Whether a server command is a team chat message. `G_SayTo` sends `SAY_TEAM`
@@ -914,6 +901,7 @@ fn reset_round_state(t: &mut state::TffaState, keep: bool, max: usize) -> bool {
         // A full map change drops identities with the rest of the overlay.
         t.home = [MAIN_MATCH; MAX_CLIENTS];
         t.pass_ok = [MAIN_MATCH; MAX_CLIENTS];
+        forget_all_given_passwords(t);
     }
     for (i, m) in t.matches.iter_mut().enumerate() {
         m.red = 0;
@@ -1434,6 +1422,7 @@ fn disable_parallel_tffa() {
         }
         s.tffa.home = [MAIN_MATCH; MAX_CLIENTS];
         s.tffa.pass_ok = [MAIN_MATCH; MAX_CLIENTS];
+        forget_all_given_passwords(&mut s.tffa);
         s.tffa.main_origin = MAIN_MATCH;
         s.tffa.pending_join = [REMEMBERED_NONE; MAX_CLIENTS];
         s.tffa.deferred_begin = [false; MAX_CLIENTS];
@@ -2155,6 +2144,9 @@ pub fn on_run_frame_post() {
     }) {
         return;
     }
+    // Bind a spectator to the instance they follow (free roam keeps it), so
+    // the only join path also owns the membership it implies (D-034).
+    adopt_followed_instances();
     // A created match whose last player went spectator or disconnected has
     // nothing left to host: close it (main is implicit and never closes).
     // Runs before the limit early-return so it also holds with no limits.
@@ -2558,8 +2550,11 @@ fn forget_client_everywhere(client_num: c_int) {
         }
         s.tffa.pending_join[cn] = REMEMBERED_NONE;
         s.tffa.home[cn] = MAIN_MATCH;
-        // A new occupant of the slot starts with no match authorisation.
+        // A new occupant of the slot starts with no match authorisation or
+        // registered match password.
         s.tffa.pass_ok[cn] = MAIN_MATCH;
+        s.tffa.pass_given[cn] = [0; MAX_TFFA_PASSWORD];
+        s.tffa.pass_given_len[cn] = 0;
     });
 }
 
@@ -2718,17 +2713,8 @@ pub fn handle_client_command(client_num: c_int) -> bool {
         cmd_create(client_num);
         return true;
     }
-    if name == b"tffa_join" {
-        match cmd_arg_i32(1) {
-            Some(id) => cmd_join(client_num, id),
-            // Bare `tffa_join` must not fall through as `0` (which now
-            // selects the main game): report the usage instead.
-            None => tell(client_num, JOIN_USAGE),
-        }
-        return true;
-    }
-    if name == b"tffa_list" {
-        cmd_list(client_num);
+    if name == b"tffa_password" {
+        cmd_password(client_num);
         return true;
     }
     false
@@ -2762,16 +2748,17 @@ enum SpectatedJoin {
     Travel { runtime: u8, identity: u8 },
     /// The watched created match no longer exists.
     NotActive,
-    /// Its outcome is already decided, so joining it would only bounce the
-    /// client back to spectator.
+    /// Its outcome is already decided (end-of-match delay or its own
+    /// intermission), so joining it would only bounce the client back to
+    /// spectator.
     Ending,
     /// It already holds `proxy_parallel_tffas_maxGroupSize` members.
     Full,
 }
 
 /// Decide the move for a team request. Main is never refused (it is implicit
-/// and always hosts a game), exactly like `tffa_join 0`; a created match is
-/// checked with the same three rules `tffa_join` applies before a travel.
+/// and always hosts a game); a created match is checked with the same
+/// active/ending/full rules an instance move applies before a travel.
 #[allow(clippy::too_many_arguments)]
 fn spectated_join(
     runtime: u8,
@@ -2805,14 +2792,120 @@ fn spectated_join(
 /// Run the `team red|blue|free` request in the instance the client is
 /// spectating.
 ///
+/// What following a player does to the spectator's own instance assignment.
+///
+/// Following is the only way into a match now (D-034), so a spectator who
+/// watches a player of TFFA N becomes a member of TFFA N immediately, not only
+/// when they ask for a team. That keeps a later free-roam spectate in the same
+/// instance, and following a player of another match moves the membership
+/// again. `None` means stay where the client already is (same instance, or a
+/// created match that cannot take another member).
+///
+/// `identity` is the match whose game runs in the watched runtime slot: a
+/// created slot's own id, or the promoted game's id while it lives in main
+/// (D-006.11). Pure for the tests.
+#[allow(clippy::too_many_arguments)]
+fn follow_adoption(
+    runtime: u8,
+    home: u8,
+    watched: u8,
+    main_origin: u8,
+    watched_active: bool,
+    watched_ending: bool,
+    watched_size: usize,
+    max_group: usize,
+) -> Option<(u8, u8)> {
+    // Main is implicit and always hosts a game; a followed created match must
+    // still be live, not in its end/intermission window, and have room.
+    if watched != MAIN_MATCH && (!watched_active || watched_ending || watched_size >= max_group) {
+        return None;
+    }
+    let identity = slot_identity(main_origin, watched);
+    if runtime == watched && home == identity {
+        None
+    } else {
+        Some((watched, identity))
+    }
+}
+
+/// Per-frame: bind every follow-spectating client to the instance it watches.
+/// A spectator may follow a player, stop following (free roam) and stay in the
+/// same instance; following a player of another instance moves it again. The
+/// move is the same assignment a team request would make, so the eventual
+/// `/team red|blue` is already in the right instance.
+fn adopt_followed_instances() {
+    let max_group = max_group_size();
+    let main_origin = state::with_state(|s| s.tffa.main_origin);
+    let viewers: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS as c_int)
+            .filter(|v| s.clients[*v as usize].is_connected)
+            .collect()
+    });
+    for viewer in viewers {
+        let Some(target) = follow_target(viewer) else {
+            // Free roam keeps the last adopted assignment.
+            continue;
+        };
+        let watched = client_match(target);
+        let (watched_active, watched_ending) = state::with_state(|s| {
+            s.tffa
+                .matches
+                .get(watched as usize)
+                .map_or((false, false), |m| {
+                    (m.active, m.ending() || m.in_intermission())
+                })
+        });
+        let (runtime, home) = state::with_state(|s| {
+            (
+                s.tffa.client_match[viewer as usize],
+                s.tffa.home[viewer as usize],
+            )
+        });
+        let Some((new_runtime, new_home)) = follow_adoption(
+            runtime,
+            home,
+            watched,
+            main_origin,
+            watched_active,
+            watched_ending,
+            match_size(watched),
+            max_group,
+        ) else {
+            continue;
+        };
+        state::with_state(|s| {
+            assign_client_instance(
+                &mut s.tffa.client_match,
+                &mut s.tffa.home,
+                &mut s.tffa.player_score,
+                &mut s.clients,
+                viewer,
+                new_runtime,
+            );
+            // A promoted game keeps its own id as the client's identity, even
+            // though both play in the runtime main slot.
+            s.tffa.home[viewer as usize] = new_home;
+        });
+        // Following away is an explicit move: a finished game must not pull
+        // them back at the next restart, and their per-match/game scores start
+        // clean in the adopted match.
+        forget_return_rosters(viewer);
+        reset_game_scores(viewer);
+        broadcast_cs_players_slot(viewer);
+        refresh_cs_players_for_viewer(viewer);
+    }
+}
+
 /// A follow-spectating client sees the followed player's instance
 /// (`effective_match`, D-006.6 follow round) but its own `client_match` still
 /// names the match it was assigned to, so the pristine `SetTeam` would put it
 /// on a team of the wrong match and drop it out of what it was watching. This
-/// moves it to the watched instance first (as a spectator, the same step every
-/// `tffa_join` makes), then lets the request run there: a protected match still
-/// answers through the existing `SetTeam` password gate with the
-/// `tffa_join <id> <password>` invite.
+/// moves it to the watched instance first (as a spectator, the same step an
+/// instance move makes), then lets the request run there: a protected match
+/// still answers through the existing `SetTeam` password gate, which accepts
+/// the password the client registered with `tffa_password` (D-034).
+///
+/// This is the only path into another match (D-034): there is no `tffa_join`.
 ///
 /// Returns true when the command was consumed (progress was refused); false
 /// lets the engine's `team` path continue, now in the watched instance.
@@ -2840,7 +2933,9 @@ fn join_spectated_instance(client_num: c_int) -> bool {
         s.tffa
             .matches
             .get(watched as usize)
-            .map_or((false, false), |m| (m.active, m.ending()))
+            .map_or((false, false), |m| {
+                (m.active, m.ending() || m.in_intermission())
+            })
     });
     let decision = spectated_join(
         runtime,
@@ -2954,16 +3049,6 @@ fn cmd_arg(n: c_int, buf: &mut [u8]) -> usize {
     buf.iter().position(|&b| b == 0).unwrap_or(buf.len())
 }
 
-fn cmd_arg_i32(n: c_int) -> Option<i32> {
-    let mut buf = [0u8; 64];
-    let end = cmd_arg(n, &mut buf);
-    core::str::from_utf8(&buf[..end])
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-}
-
-const JOIN_USAGE: &str = "print \"Usage: tffa_join <match> [password] (0 = main game, 1..N = created matches, see tffa_list). A password is only needed to play in a protected match; anyone may spectate one.\n\"";
-
 /// The TFFA identity whose game runs in a runtime slot: a created slot's own
 /// id, or the promoted game's id while it lives in the main slot (`main_origin`
 /// `0` = main's own game). Pure for the tests.
@@ -2975,85 +3060,193 @@ fn slot_identity(main_origin: u8, slot: u8) -> u8 {
     }
 }
 
+/// Why the password gate refuses a team join: no password was registered, or
+/// the registered one is not this match's. Pure for the tests.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PasswordDenial {
+    /// No `tffa_password` registered yet.
+    Missing,
+    /// A password is registered but does not match the client's match.
+    Wrong,
+}
+
+/// The password gate's verdict for `client_num`: `None` when the team join may
+/// proceed (open match, match creator, or a matching registration), otherwise
+/// whether the client has no registration or a wrong one.
+fn password_denial(
+    matches: &[state::TffaMatch; TOTAL_MATCH_SLOTS],
+    client_match: &[u8; MAX_CLIENTS],
+    main_origin: u8,
+    pass_ok: &[u8; MAX_CLIENTS],
+    pass_given: &[[u8; MAX_TFFA_PASSWORD]; MAX_CLIENTS],
+    pass_given_len: &[u8; MAX_CLIENTS],
+    client_num: usize,
+) -> Option<PasswordDenial> {
+    let Some(slot) = client_match.get(client_num) else {
+        return Some(PasswordDenial::Missing);
+    };
+    let identity = slot_identity(main_origin, *slot);
+    let m = matches.get(identity as usize)?;
+    if !m.has_password() {
+        return None;
+    }
+    if pass_ok.get(client_num).copied() == Some(identity) {
+        return None;
+    }
+    let given = client_password(pass_given, pass_given_len, client_num);
+    if given.is_empty() {
+        Some(PasswordDenial::Missing)
+    } else if m.password_matches(given) {
+        None
+    } else {
+        Some(PasswordDenial::Wrong)
+    }
+}
+
 /// Whether `client_num` may join RED/BLUE in the match it is currently in:
 /// always true for an open match, and for a protected one only once the client
-/// has given its password (`pass_ok` names its identity). Spectating is never
-/// gated. Pure for the tests.
+/// has given its password — either by creating the match (`pass_ok` names its
+/// identity, D-006.15) or by registering it with `tffa_password` (D-034, which
+/// is compared with the match the client is in). Spectating is never gated.
+/// Pure for the tests.
 fn password_cleared(
     matches: &[state::TffaMatch; TOTAL_MATCH_SLOTS],
     client_match: &[u8; MAX_CLIENTS],
     main_origin: u8,
     pass_ok: &[u8; MAX_CLIENTS],
+    pass_given: &[[u8; MAX_TFFA_PASSWORD]; MAX_CLIENTS],
+    pass_given_len: &[u8; MAX_CLIENTS],
     client_num: usize,
 ) -> bool {
-    let Some(slot) = client_match.get(client_num) else {
+    password_denial(
+        matches,
+        client_match,
+        main_origin,
+        pass_ok,
+        pass_given,
+        pass_given_len,
+        client_num,
+    )
+    .is_none()
+}
+
+/// The password a client registered with `tffa_password` (`&[]` = none).
+fn client_password<'a>(
+    pass_given: &'a [[u8; MAX_TFFA_PASSWORD]; MAX_CLIENTS],
+    pass_given_len: &[u8; MAX_CLIENTS],
+    client_num: usize,
+) -> &'a [u8] {
+    let len = pass_given_len
+        .get(client_num)
+        .copied()
+        .unwrap_or(0)
+        .min(MAX_TFFA_PASSWORD as u8) as usize;
+    pass_given
+        .get(client_num)
+        .map(|row| &row[..len])
+        .unwrap_or(&[])
+}
+
+/// Record `given` as `client_num`'s registered match password (D-034). Refuses
+/// a password longer than [`MAX_TFFA_PASSWORD`] without touching the previous
+/// one, exactly like [`state::TffaMatch::set_password`].
+fn store_client_password(t: &mut state::TffaState, client_num: usize, given: &[u8]) -> bool {
+    if client_num >= MAX_CLIENTS || given.len() > MAX_TFFA_PASSWORD {
         return false;
-    };
-    let identity = slot_identity(main_origin, *slot);
-    let Some(m) = matches.get(identity as usize) else {
-        return true;
-    };
-    !m.has_password() || pass_ok.get(client_num).copied() == Some(identity)
+    }
+    t.pass_given[client_num] = [0; MAX_TFFA_PASSWORD];
+    t.pass_given[client_num][..given.len()].copy_from_slice(given);
+    t.pass_given_len[client_num] = given.len() as u8;
+    true
 }
 
-/// What a password argument of `tffa_join` did.
+/// Drop every client's registered `tffa_password` (a full map change or a
+/// disable ends the overlay it belonged to).
+fn forget_all_given_passwords(t: &mut state::TffaState) {
+    t.pass_given = [[0; MAX_TFFA_PASSWORD]; MAX_CLIENTS];
+    t.pass_given_len = [0; MAX_CLIENTS];
+}
+
+const PASSWORD_USAGE: &str = "print \"Usage: tffa_password <password> (the password used when you join a protected TFFA match's teams with /team red|blue).\n\"";
+
+/// What registering a password did for the client's current match.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Auth {
-    /// The client's match has no password: nothing to unlock.
-    Open,
-    /// The password matched and the client may now join a team.
-    Accepted,
-    /// The password did not match; the client keeps spectating.
-    Wrong,
-    /// Longer than [`MAX_TFFA_PASSWORD`]; never compared.
-    TooLong,
+enum PasswordRegistration {
+    /// Stored for a match the client is not in yet (or an open one).
+    Saved,
+    /// It matches the client's current protected match and authorises it.
+    Accepted(u8),
+    /// It does not match the client's current protected match.
+    Wrong(u8),
 }
 
-/// Give `given` as the password of the match the client is in, recording the
-/// authorisation by **identity**. No move, no team change: the client picks a
-/// team itself (`/team red|blue`).
-fn authenticate_here(client_num: c_int, given: &[u8]) -> Auth {
+/// `tffa_password <password>`: register the password the client's next
+/// protected team join uses (D-034). Joining stays spectate-then-`/team
+/// red|blue`; this command only stores the credential, so it may be given
+/// before travelling to the match (while following one of its players) as well
+/// as from inside it.
+fn cmd_password(client_num: c_int) {
     if !(0..MAX_CLIENTS as c_int).contains(&client_num) {
-        return Auth::Wrong;
+        return;
     }
-    if given.len() > MAX_TFFA_PASSWORD {
-        return Auth::TooLong;
+    let mut buf = [0u8; MAX_TFFA_PASSWORD + 64];
+    let n = cmd_arg(1, &mut buf);
+    if n == 0 {
+        tell(client_num, PASSWORD_USAGE);
+        return;
     }
-    let cn = client_num as usize;
-    state::with_state(|s| {
-        let identity = slot_identity(s.tffa.main_origin, s.tffa.client_match[cn]);
-        let m = &s.tffa.matches[identity as usize];
-        if !m.has_password() {
-            return Auth::Open;
-        }
-        if !m.password_matches(given) {
-            return Auth::Wrong;
-        }
-        s.tffa.pass_ok[cn] = identity;
-        Auth::Accepted
-    })
-}
-
-/// Tell the client the outcome of a password attempt made by
-/// `tffa_join <id> <password>`; the command's own paths report their own cases
-/// and fall back here for `Open`/`TooLong`.
-fn send_auth_outcome(client_num: c_int, auth: Auth) {
-    match auth {
-        Auth::Open => tell(
-            client_num,
-            "print \"This match is not password protected: join a team with /team red|blue.\n\"",
-        ),
-        Auth::Accepted => tell(
-            client_num,
-            "print \"Password accepted: join a team with /team red|blue.\n\"",
-        ),
-        Auth::Wrong => tell(
-            client_num,
-            "print \"Wrong password: you can still spectate this match.\n\"",
-        ),
-        Auth::TooLong => tell(
+    if n > MAX_TFFA_PASSWORD {
+        tell(
             client_num,
             &format!("print \"Password too long (max {MAX_TFFA_PASSWORD} characters).\n\""),
+        );
+        return;
+    }
+    if !enabled() {
+        tell(
+            client_num,
+            "print \"TFFA matches are not enabled on this server (GT_TEAM only).\n\"",
+        );
+        return;
+    }
+    let cn = client_num as usize;
+    let outcome = state::with_state(|s| {
+        if !store_client_password(&mut s.tffa, cn, &buf[..n]) {
+            return PasswordRegistration::Saved;
+        }
+        // Already in a protected match this password opens: authorise it now
+        // so `/team red|blue` can follow directly. A spectator of another
+        // match keeps the registration for the move it makes later. A wrong
+        // password is reported immediately, unless the client is already
+        // authorised (its match creator), in which case registering a new one
+        // must not take that authorisation away.
+        let identity = slot_identity(s.tffa.main_origin, s.tffa.client_match[cn]);
+        let m = &s.tffa.matches[identity as usize];
+        if m.password_matches(&buf[..n]) {
+            s.tffa.pass_ok[cn] = identity;
+            PasswordRegistration::Accepted(identity)
+        } else if m.has_password() && s.tffa.pass_ok[cn] != identity {
+            PasswordRegistration::Wrong(identity)
+        } else {
+            PasswordRegistration::Saved
+        }
+    });
+    match outcome {
+        PasswordRegistration::Accepted(id) => tell(
+            client_num,
+            &format!(
+                "print \"Password accepted for match {id}: join a team with /team red|blue.\n\""
+            ),
+        ),
+        PasswordRegistration::Wrong(id) => tell(
+            client_num,
+            &format!(
+                "print \"Wrong password for match {id}: the tffa_password you gave is not valid. You can still spectate it; use tffa_password <password> with the correct one to play.\n\""
+            ),
+        ),
+        PasswordRegistration::Saved => tell(
+            client_num,
+            "print \"Password saved: it is used when you join a protected TFFA match's teams with /team red|blue.\n\"",
         ),
     }
 }
@@ -3072,27 +3265,50 @@ pub fn password_gate_blocks(client_num: c_int) -> bool {
             &s.tffa.client_match,
             s.tffa.main_origin,
             &s.tffa.pass_ok,
+            &s.tffa.pass_given,
+            &s.tffa.pass_given_len,
             cn,
         )
     })
 }
 
-/// Tell a client why its team join was refused (the `SetTeam` wrapper). The
-/// match id is the client's own identity, so a promoted game is named by its
-/// own id even though it plays in the main slot.
+/// The gate verdict for a client, or `None` when the gate lets it through.
+fn client_password_denial(client_num: c_int) -> Option<PasswordDenial> {
+    if !(0..MAX_CLIENTS as c_int).contains(&client_num) {
+        return None;
+    }
+    let cn = client_num as usize;
+    state::with_state(|s| {
+        password_denial(
+            &s.tffa.matches,
+            &s.tffa.client_match,
+            s.tffa.main_origin,
+            &s.tffa.pass_ok,
+            &s.tffa.pass_given,
+            &s.tffa.pass_given_len,
+            cn,
+        )
+    })
+}
+
+/// `print` text telling the client why its protected team join was refused.
+fn password_denial_text(denial: Option<PasswordDenial>) -> &'static str {
+    match denial {
+        Some(PasswordDenial::Wrong) => {
+            "print \"Wrong password for this match: the tffa_password you registered is not valid. Use tffa_password <password> with the correct one, then /team red|blue to play in it. Anyone may spectate.\n\""
+        }
+        _ => {
+            "print \"This match is password protected: use tffa_password <password>, then /team red|blue to play in it. Anyone may spectate.\n\""
+        }
+    }
+}
+
+/// Tell a client why its team join was refused (the `SetTeam` wrapper): a
+/// missing registration asks for one, a wrong one says it is wrong.
 pub fn send_password_required(client_num: c_int) {
-    let id = state::with_state(|s| {
-        s.tffa
-            .client_match
-            .get(client_num as usize)
-            .map(|slot| slot_identity(s.tffa.main_origin, *slot))
-            .unwrap_or(MAIN_MATCH)
-    });
     tell(
         client_num,
-        &format!(
-            "print \"This match is password protected: use tffa_join {id} <password> to play in it. Anyone may spectate.\n\""
-        ),
+        password_denial_text(client_password_denial(client_num)),
     );
 }
 
@@ -3152,8 +3368,8 @@ fn raw_token_spans(cmd: &[u8]) -> Vec<(usize, usize)> {
     }
 }
 
-/// Redact the password argument of `tffa_create`/`tffa_join` from a raw client
-/// command before it is written to the verbose diagnostics log
+/// Redact the password argument of `tffa_create`/`tffa_password` from a raw
+/// client command before it is written to the verbose diagnostics log
 /// (`proxy_debug.log`). Everything else is returned byte for byte, so a log
 /// line still shows the command shape. Pure for the tests.
 pub fn redact_client_command(cmd: &[u8]) -> Vec<u8> {
@@ -3170,7 +3386,7 @@ pub fn redact_client_command(cmd: &[u8]) -> Vec<u8> {
         .unwrap_or(first_token);
     let secret_index = match name {
         b"tffa_create" => 1,
-        b"tffa_join" => 2,
+        b"tffa_password" => 1,
         _ => return cmd.to_vec(),
     };
     let Some(&(secret, secret_end)) = spans.get(secret_index) else {
@@ -3181,18 +3397,6 @@ pub fn redact_client_command(cmd: &[u8]) -> Vec<u8> {
     out.extend_from_slice(b"***");
     out.extend_from_slice(&cmd[secret_end..]);
     out
-}
-
-/// Resolve a `tffa_join` argument for a created match slot (`1..=max`).
-///
-/// Main (`0`) is handled before this call (`cmd_join` routes it through
-/// `cmd_leave`), so `0` is not a valid target here.
-fn join_target(id: i32, max: usize) -> Option<u8> {
-    if (1..=MAX_MATCHES as i32).contains(&id) && id as usize <= max {
-        Some(id as u8)
-    } else {
-        None
-    }
 }
 
 fn tell(client_num: c_int, text: &str) {
@@ -3281,62 +3485,6 @@ fn counted_match_size(
         .count()
 }
 
-/// Pure `tffa_list` body: the main line counts only connected players in main
-/// (not the free slots that also default to `MAIN_MATCH`), and every active
-/// created match counts only its connected members. A password-protected match
-/// is marked, including a protected game promoted into the main slot under its
-/// own identity (`main_origin`).
-fn render_match_list(
-    max: usize,
-    main_origin: u8,
-    matches: &[state::TffaMatch; TOTAL_MATCH_SLOTS],
-    client_match: &[u8; MAX_CLIENTS],
-    connected: &[bool; MAX_CLIENTS],
-) -> String {
-    let mut out = String::from("Matches:");
-    for (i, m) in matches.iter().enumerate() {
-        let id = i as u8;
-        if id != MAIN_MATCH && i > max {
-            break;
-        }
-        if id != MAIN_MATCH && !m.active {
-            continue;
-        }
-        let size = counted_match_size(id, client_match, connected);
-        // Main is open unless it hosts a promoted protected game.
-        let identity = slot_identity(main_origin, id);
-        let protected = matches
-            .get(identity as usize)
-            .map(state::TffaMatch::has_password)
-            .unwrap_or(false);
-        let lock = if protected { " ^3[password]^7" } else { "" };
-        let limits = format!(
-            ", fl {}, tl {}",
-            if m.frag_limit > 0 {
-                m.frag_limit.to_string()
-            } else {
-                "-".to_owned()
-            },
-            if m.time_limit > 0 {
-                format!("{}m", m.time_limit)
-            } else {
-                "-".to_owned()
-            }
-        );
-        let intermission = if m.in_intermission() {
-            " ^3[intermission]^7"
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "\nTFFA {id}: {size} players, {}-{}^7{lock}{limits}{intermission}",
-            m.red, m.blue
-        ));
-    }
-    out.push('\n');
-    out
-}
-
 /// Team a creator joins in a just-created match: the smaller of its two tally
 /// sides, red on a tie (a fresh slot is 0-0, so creators start red unless a
 /// stale tally somehow survived — they should not). Pure for the test.
@@ -3350,7 +3498,7 @@ fn team_name(team: i32) -> &'static CStr {
 }
 
 /// The slot `tffa_create` opens, or `None` when every slot up to `max` is in
-/// use. Slots are `1..=max` (matching `cmd_list`); a slot is free when it is
+/// use. Slots are `1..=max`; a slot is free when it is
 /// inactive and no client is still assigned to it. A slot whose clients are
 /// waiting to return to it — a finished match's roster (D-006.10), or a game
 /// promoted into the main slot (D-006.11) — is only taken when no free slot
@@ -3416,7 +3564,7 @@ fn cmd_create(client_num: c_int) {
     }
     // Hoisted: `max_matches()` itself takes the state lock, and `with_state`
     // is non-reentrant — calling it inside the closure below deadlocks the
-    // engine thread (the `tffa_list`/`tffa_create` server crash).
+    // engine thread (the `tffa_create` server crash).
     let max = max_matches();
     // A new match inherits the server's limits at creation (D-032).
     let (default_frag, default_time) = server_limits();
@@ -3435,7 +3583,8 @@ fn cmd_create(client_num: c_int) {
     };
     // Travel last among the checks that can refuse: a playing client is
     // moved to spectator (which suicides them), so no refusal may come after
-    // it. `tffa_create` works ingame, exactly like `tffa_join`.
+    // it. `tffa_create` works ingame too, like every team request that moves
+    // the client between instances.
     if !travel_to_spectator(client_num) {
         return;
     }
@@ -3548,233 +3697,17 @@ fn cmd_create(client_num: c_int) {
         tell(
             client_num,
             &format!(
-                "print \"Created match {id} ({limits}) and joined {side} team. Invite others with tffa_join {id}.\n\""
+                "print \"Created match {id} ({limits}) and joined {side} team. Others spectate you and join with /team red|blue.\n\""
             ),
         );
     } else {
         tell(
             client_num,
             &format!(
-                "print \"Created password-protected match {id} ({limits}) and joined {side} team. Players join with tffa_join {id} <password>; anyone may spectate with tffa_join {id}.\n\""
+                "print \"Created password-protected match {id} ({limits}) and joined {side} team. Others spectate you, set tffa_password <password>, then join with /team red|blue.\n\""
             ),
         );
     }
-}
-
-fn cmd_join(client_num: c_int, id: i32) {
-    if !(0..MAX_CLIENTS as c_int).contains(&client_num) {
-        return;
-    }
-    // `tffa_join 0` returns to the main game and closes the match being left
-    // when nobody is left playing there. Like the other travel commands it
-    // works even when the feature gate is off (a match can outlive the
-    // cvar/gametype that opened it).
-    if id == MAIN_MATCH as i32 {
-        cmd_leave(client_num);
-        return;
-    }
-    if !enabled() {
-        tell(
-            client_num,
-            "print \"TFFA matches are not enabled on this server (GT_TEAM only).\n\"",
-        );
-        return;
-    }
-    let Some(id) = join_target(id, max_matches()) else {
-        tell(client_num, JOIN_USAGE);
-        return;
-    };
-    // Optional password. It is only needed to *play*: joining without one
-    // still travels to the match as a spectator, which is how anyone can watch
-    // a protected match.
-    let mut pbuf = [0u8; MAX_TFFA_PASSWORD + 64];
-    let pn = cmd_arg(2, &mut pbuf);
-    let given = &pbuf[..pn];
-    // Already in the game of `id`: its own runtime slot, or a promoted game
-    // running in the main slot (identity `main_origin`, D-006.11). There is no
-    // move, so do not put the client through the spectator step (a travel would
-    // kill a playing client for nothing). `tffa_join 0` says the same through
-    // `cmd_leave`.
-    let runtime = client_match(client_num);
-    let main_origin = state::with_state(|s| s.tffa.main_origin);
-    if runtime == id || (runtime == MAIN_MATCH && main_origin == id) {
-        // Already allowed to play here — an open match, or the password was
-        // given before — there is nothing to do.
-        if state::with_state(|s| {
-            password_cleared(
-                &s.tffa.matches,
-                &s.tffa.client_match,
-                s.tffa.main_origin,
-                &s.tffa.pass_ok,
-                client_num as usize,
-            )
-        }) {
-            tell(
-                client_num,
-                &format!("print \"You are already in match {id}.\n\""),
-            );
-            return;
-        }
-        // A spectator already in a protected match can unlock its teams
-        // without travelling: the same check a password argument makes.
-        if given.is_empty() {
-            tell(
-                client_num,
-                &format!(
-                    "print \"Match {id} is password protected: you are spectating. Use tffa_join {id} <password> to play in it.\n\""
-                ),
-            );
-            return;
-        }
-        let auth = authenticate_here(client_num, given);
-        if auth == Auth::Wrong {
-            crate::diagnostics::suspicious(
-                "tffa",
-                format!("password rejected for client {client_num} on match {id}"),
-            );
-            tell(
-                client_num,
-                &format!("print \"Wrong password for match {id}: you can still spectate it.\n\""),
-            );
-            return;
-        }
-        if auth == Auth::Accepted {
-            tell(
-                client_num,
-                "print \"Password accepted: join a team with /team red|blue.\n\"",
-            );
-        } else {
-            // `TooLong` (reported by `send_auth_outcome`) and `Open` (the
-            // match lost its password meanwhile) both end here.
-            send_auth_outcome(client_num, auth);
-        }
-        return;
-    }
-    let active = state::with_state(|s| s.tffa.matches[id as usize].active);
-    if !active {
-        if id == main_origin && main_origin != MAIN_MATCH {
-            // Its game is running in the main slot (D-006.11): there is no
-            // active slot to join, the client has to come to main first.
-            tell(
-                client_num,
-                &format!(
-                    "print \"The game of match {id} is running as the main game: use tffa_join 0, then tffa_join {id} <password> to play in it.\n\""
-                ),
-            );
-        } else {
-            tell(client_num, "print \"That match is not active.\n\"");
-        }
-        return;
-    }
-    // A match whose outcome is already decided is in its one-second end
-    // window: joining it would only move the client back to spectator when it
-    // closes.
-    if match_ending(id) {
-        tell(client_num, &format!("print \"Match {id} is ending.\n\""));
-        return;
-    }
-    if match_size(id) >= max_group_size() {
-        tell(client_num, "print \"That match is full.\n\"");
-        return;
-    }
-    // Decided before the travel below: the move is not refusable, only the
-    // authorisation to play is. An authorisation this client already holds for
-    // the id (it gave the password before) survives the move.
-    let (protected, authorised) = state::with_state(|s| {
-        let already = s.tffa.pass_ok[client_num as usize] == id;
-        let m = &s.tffa.matches[id as usize];
-        (
-            m.has_password(),
-            m.has_password() && (already || m.password_matches(given)),
-        )
-    });
-    if protected && !authorised && !given.is_empty() {
-        crate::diagnostics::suspicious(
-            "tffa",
-            format!("password rejected for client {client_num} on match {id}"),
-        );
-    }
-    // Every check that can refuse has passed: a playing client is moved to
-    // spectator now (which suicides them), so the instance switch is the only
-    // thing left.
-    if !travel_to_spectator(client_num) {
-        return;
-    }
-    cmd_leave_silent(client_num);
-    state::with_state(|s| {
-        assign_client_instance(
-            &mut s.tffa.client_match,
-            &mut s.tffa.home,
-            &mut s.tffa.player_score,
-            &mut s.clients,
-            client_num,
-            id,
-        );
-        if protected && authorised {
-            s.tffa.pass_ok[client_num as usize] = id;
-        }
-    });
-    // The old id's roster must not pull them back at the restart.
-    forget_return_rosters(client_num);
-    reset_game_scores(client_num);
-    broadcast_cs_players_slot(client_num);
-    refresh_cs_players_for_viewer(client_num);
-    if !protected {
-        tell(client_num, &format!("print \"Joined match {id}.\n\""));
-    } else if authorised {
-        tell(
-            client_num,
-            &format!("print \"Joined match {id}. You may join a team with /team red|blue.\n\""),
-        );
-    } else if given.is_empty() {
-        tell(
-            client_num,
-            &format!(
-                "print \"Joined match {id} as a spectator. It is password protected: use tffa_join {id} <password> to play in it.\n\""
-            ),
-        );
-    } else if given.len() > MAX_TFFA_PASSWORD {
-        tell(
-            client_num,
-            &format!(
-                "print \"Joined match {id} as a spectator: password too long (max {MAX_TFFA_PASSWORD} characters). Use tffa_join {id} <password> to play in it.\n\""
-            ),
-        );
-    } else {
-        tell(
-            client_num,
-            &format!(
-                "print \"Joined match {id} as a spectator: wrong password. Use tffa_join {id} <password> to play in it.\n\""
-            ),
-        );
-    }
-}
-
-fn cmd_leave(client_num: c_int) {
-    if !(0..MAX_CLIENTS as c_int).contains(&client_num) {
-        return;
-    }
-    let (slot, home) = state::with_state(|s| {
-        (
-            s.tffa.client_match[client_num as usize],
-            s.tffa.home[client_num as usize],
-        )
-    });
-    // Already in main, runtime and identity: nothing to move.
-    if slot == MAIN_MATCH && home == MAIN_MATCH {
-        tell(client_num, "print \"You are already in the main game.\n\"");
-        return;
-    }
-    // `tffa_join 0` works ingame too: the playing client is moved to spectator
-    // first. A player whose game was promoted into main is already there at
-    // runtime; leaving only drops its id, so no suicide.
-    if slot != MAIN_MATCH && !travel_to_spectator(client_num) {
-        return;
-    }
-    cmd_leave_silent(client_num);
-    broadcast_cs_players_slot(client_num);
-    refresh_cs_players_for_viewer(client_num);
-    tell(client_num, "print \"Left your match (back to main).\n\"");
 }
 
 fn cmd_leave_silent(client_num: c_int) {
@@ -3789,7 +3722,7 @@ fn cmd_leave_silent(client_num: c_int) {
     // their old id at the next restart.
     forget_return_rosters(client_num);
     // A created match nobody is left in game in has nothing to host: close it
-    // instead of leaving an empty "active" slot in `tffa_list`. Main is
+    // instead of leaving an empty "active" slot. Main is
     // implicit and never closes.
     close_if_empty(old);
 }
@@ -3942,15 +3875,6 @@ fn close_empty_created_matches() {
     for id in empty {
         close_instance(id);
     }
-}
-
-fn cmd_list(client_num: c_int) {
-    // Hoisted before `with_state` (same non-reentrancy as `cmd_create`).
-    let max = max_matches();
-    let (matches, table, main_origin) =
-        state::with_state(|s| (s.tffa.matches, s.tffa.client_match, s.tffa.main_origin));
-    let out = render_match_list(max, main_origin, &matches, &table, &connected_clients());
-    tell(client_num, &format!("print \"{out}\""));
 }
 
 // ---------------------------------------------------------------------------
@@ -7092,26 +7016,11 @@ mod tests {
         assert_eq!(counts[3], (0, 0));
     }
 
-    #[test]
-    fn join_target_accepts_created_slots_up_to_the_limit_only() {
-        // Main (0) is routed to `cmd_leave` before this resolution, so it is
-        // not a created slot.
-        assert_eq!(join_target(0, 8), None);
-        assert_eq!(join_target(-1, 8), None);
-        assert_eq!(join_target(1, 8), Some(1));
-        assert_eq!(join_target(8, 8), Some(8));
-        // The admin's `proxy_parallel_tffas_maxMatches` caps the accepted ids.
-        assert_eq!(join_target(5, 4), None);
-        assert_eq!(join_target(9, 8), None);
-        // A wrapped negative must not select the top slot.
-        assert_eq!(join_target(i32::MIN, 8), None);
-    }
-
     /// `/team red` from a spectator watching another instance: the move goes to
     /// the watched game, never to the match the client is assigned to. Main is
     /// accepted as a destination (a promoted game keeps its own identity), and
-    /// a created match is checked with the same active/ending/full rules
-    /// `tffa_join` applies.
+    /// a created match is checked with the same active/ending/full rules an
+    /// instance move applies.
     #[test]
     fn a_spectated_join_travels_to_the_watched_instance() {
         // Already there: no move, the game's own join path runs.
@@ -7173,6 +7082,91 @@ mod tests {
         );
     }
 
+    /// Requirement: spectating a player of TFFA 1 makes the spectator a member
+    /// of TFFA 1, and spectating a player of TFFA 0 moves that membership back
+    /// to TFFA 0. The same decision is what the frame pass applies; free roam
+    /// keeps the last assignment because only a follow change moves it.
+    #[test]
+    fn following_binds_the_spectator_to_the_watched_instance() {
+        // Main (0) -> TFFA 1.
+        assert_eq!(
+            follow_adoption(0, 0, 1, 0, true, false, 1, 12),
+            Some((1, 1))
+        );
+        // TFFA 1 -> main (0).
+        assert_eq!(
+            follow_adoption(1, 1, 0, 0, true, false, 1, 12),
+            Some((0, 0))
+        );
+        // Already in the watched instance: following again changes nothing and
+        // must not reset anything.
+        assert_eq!(follow_adoption(1, 1, 1, 0, true, false, 1, 12), None);
+        assert_eq!(follow_adoption(0, 0, 0, 0, true, false, 1, 12), None);
+        // Main hosts a promoted game identity 5: following its player keeps the
+        // runtime main slot but binds the identity to 5.
+        assert_eq!(
+            follow_adoption(0, 0, 0, 5, true, false, 1, 12),
+            Some((0, 5))
+        );
+        assert_eq!(follow_adoption(0, 5, 0, 5, true, false, 1, 12), None);
+        // A followed created match must be live, not ending/in intermission,
+        // and not already full. Following still shows it through
+        // `effective_match`, but does not make the spectator a member.
+        assert_eq!(follow_adoption(0, 0, 1, 0, false, false, 1, 12), None);
+        assert_eq!(follow_adoption(0, 0, 1, 0, true, true, 1, 12), None);
+        assert_eq!(follow_adoption(0, 0, 1, 0, true, false, 12, 12), None);
+        assert_eq!(
+            follow_adoption(0, 0, 1, 0, true, false, 11, 12),
+            Some((1, 1))
+        );
+    }
+
+    /// Requirement: a TFFA instance with nobody playing is deleted, and the
+    /// people spectating it return to TFFA 0. Main is never reported for
+    /// closure.
+    #[test]
+    fn an_empty_instance_returns_its_following_spectators_to_main() {
+        let mut matches = [state::TffaMatch::default(); TOTAL_MATCH_SLOTS];
+        matches[MAIN_MATCH as usize].active = true;
+        matches[1].active = true;
+        matches[1].red = 2;
+        matches[1].blue = 1;
+
+        // Two followers were bound to TFFA 1 by the follow pass; nobody is
+        // playing there any more (the last player went spectator/disconnected).
+        let mut client_match = [MAIN_MATCH; MAX_CLIENTS];
+        let mut home = [MAIN_MATCH; MAX_CLIENTS];
+        let mut score = [0i32; MAX_CLIENTS];
+        client_match[2] = 1;
+        home[2] = 1;
+        client_match[3] = 1;
+        home[3] = 1;
+        let playing = [false; MAX_CLIENTS];
+
+        assert_eq!(
+            empty_created_matches(&matches, &client_match, &playing),
+            vec![1]
+        );
+        let mut pass_ok = [MAIN_MATCH; MAX_CLIENTS];
+        pass_ok[2] = 1;
+        let moved = close_instance_state(
+            &mut matches,
+            &mut client_match,
+            &mut home,
+            &mut pass_ok,
+            &mut score,
+            1,
+        );
+        assert_eq!(moved, vec![2, 3]);
+        assert!(!matches[1].active);
+        assert!(matches[MAIN_MATCH as usize].active);
+        // The followers are back in TFFA 0, runtime and identity.
+        assert_eq!(client_match[2], MAIN_MATCH);
+        assert_eq!(home[2], MAIN_MATCH);
+        assert_eq!(client_match[3], MAIN_MATCH);
+        assert_eq!(home[3], MAIN_MATCH);
+    }
+
     /// Only a playing-team request is a join; every other `team` request keeps
     /// its pristine meaning (spectator/follow/scoreboard must not move the
     /// client between instances).
@@ -7191,34 +7185,6 @@ mod tests {
         assert_eq!(join_team_arg(b"score"), None);
         assert_eq!(join_team_arg(b"follow1"), None);
         assert_eq!(join_team_arg(b""), None);
-    }
-
-    /// A protected match is marked in `tffa_list`, including a protected game
-    /// promoted into the main slot (its password lives with its identity, so
-    /// the main line has to resolve `main_origin`).
-    #[test]
-    fn tffa_list_marks_password_protected_matches() {
-        let mut matches = [state::TffaMatch::default(); TOTAL_MATCH_SLOTS];
-        matches[MAIN_MATCH as usize].active = true;
-        matches[1].active = true;
-        assert!(matches[1].set_password(b"hunter2"));
-        let table = [MAIN_MATCH; MAX_CLIENTS];
-        let connected = [false; MAX_CLIENTS];
-
-        let out = render_match_list(8, MAIN_MATCH, &matches, &table, &connected);
-        assert!(
-            out.contains("\nTFFA 1: 0 players, 0-0^7 ^3[password]^7"),
-            "{out}"
-        );
-        assert!(!out.contains("TFFA 0: 0 players, 0-0^7 ^3[password]^7"));
-
-        // After a promotion identity 1 plays in the main slot: the main line
-        // carries its lock.
-        let out = render_match_list(8, 1, &matches, &table, &connected);
-        assert!(
-            out.contains("TFFA 0: 0 players, 0-0^7 ^3[password]^7"),
-            "{out}"
-        );
     }
 
     /// Passwords are exact, case-sensitive and never empty: an open match has
@@ -7245,7 +7211,8 @@ mod tests {
     /// Protection gates *playing*, not membership: a client in a protected
     /// match may spectate without the password, an authorisation for another id
     /// does not count, and a protected game promoted into the main slot is
-    /// checked under its own identity.
+    /// checked under its own identity. A password registered with
+    /// `tffa_password` (D-034) opens the match it matches, with no id needed.
     #[test]
     fn a_protected_match_refuses_play_until_its_password_is_given() {
         let mut matches = [state::TffaMatch::default(); TOTAL_MATCH_SLOTS];
@@ -7256,6 +7223,8 @@ mod tests {
 
         let mut client_match = [MAIN_MATCH; MAX_CLIENTS];
         let mut pass_ok = [MAIN_MATCH; MAX_CLIENTS];
+        let mut given = [[0u8; MAX_TFFA_PASSWORD]; MAX_CLIENTS];
+        let mut given_len = [0u8; MAX_CLIENTS];
         client_match[2] = 1;
 
         // Spectator of the protected match: still a member (snapshots, scores,
@@ -7265,6 +7234,8 @@ mod tests {
             &client_match,
             MAIN_MATCH,
             &pass_ok,
+            &given,
+            &given_len,
             2
         ));
         // Main stays open.
@@ -7273,15 +7244,20 @@ mod tests {
             &client_match,
             MAIN_MATCH,
             &pass_ok,
+            &given,
+            &given_len,
             3
         ));
-        // The password unlocks the match; another id's authorisation does not.
+        // A match creator's authorisation unlocks the match; another id's
+        // authorisation does not.
         pass_ok[2] = 1;
         assert!(password_cleared(
             &matches,
             &client_match,
             MAIN_MATCH,
             &pass_ok,
+            &given,
+            &given_len,
             2
         ));
         pass_ok[2] = 2;
@@ -7290,28 +7266,237 @@ mod tests {
             &client_match,
             MAIN_MATCH,
             &pass_ok,
+            &given,
+            &given_len,
             2
         ));
-        // An open created match needs nothing.
-        client_match[2] = 2;
-        pass_ok[2] = MAIN_MATCH;
+        // A registered password opens the same match (the `tffa_password`
+        // path): exact, case-sensitive, and an empty registration opens
+        // nothing.
+        given[2][..9].copy_from_slice(b"swordfish");
+        given_len[2] = 9;
         assert!(password_cleared(
             &matches,
             &client_match,
             MAIN_MATCH,
             &pass_ok,
+            &given,
+            &given_len,
+            2
+        ));
+        given[2][..9].copy_from_slice(b"Swordfish");
+        assert!(!password_cleared(
+            &matches,
+            &client_match,
+            MAIN_MATCH,
+            &pass_ok,
+            &given,
+            &given_len,
+            2
+        ));
+        given_len[2] = 0;
+        assert!(!password_cleared(
+            &matches,
+            &client_match,
+            MAIN_MATCH,
+            &pass_ok,
+            &given,
+            &given_len,
+            2
+        ));
+        // A registration for one match does not open another.
+        given[2][..9].copy_from_slice(b"swordfish");
+        given_len[2] = 9;
+        client_match[2] = 2;
+        assert!(password_cleared(
+            &matches,
+            &client_match,
+            MAIN_MATCH,
+            &pass_ok,
+            &given,
+            &given_len,
+            2
+        ));
+        client_match[2] = 1;
+        assert!(password_cleared(
+            &matches,
+            &client_match,
+            MAIN_MATCH,
+            &pass_ok,
+            &given,
+            &given_len,
+            2
+        ));
+        // An open created match needs nothing.
+        client_match[2] = 2;
+        pass_ok[2] = MAIN_MATCH;
+        given_len[2] = 0;
+        assert!(password_cleared(
+            &matches,
+            &client_match,
+            MAIN_MATCH,
+            &pass_ok,
+            &given,
+            &given_len,
             2
         ));
         // Identity 1 promoted into the main slot: a fresh main client cannot
-        // join its teams for free.
-        assert!(!password_cleared(&matches, &client_match, 1, &pass_ok, 4));
+        // join its teams for free, but its registered password opens it.
+        assert!(!password_cleared(
+            &matches,
+            &client_match,
+            1,
+            &pass_ok,
+            &given,
+            &given_len,
+            4
+        ));
+        given[4][..9].copy_from_slice(b"swordfish");
+        given_len[4] = 9;
+        assert!(password_cleared(
+            &matches,
+            &client_match,
+            1,
+            &pass_ok,
+            &given,
+            &given_len,
+            4
+        ));
         pass_ok[4] = 1;
-        assert!(password_cleared(&matches, &client_match, 1, &pass_ok, 4));
+        assert!(password_cleared(
+            &matches,
+            &client_match,
+            1,
+            &pass_ok,
+            &given,
+            &given_len,
+            4
+        ));
         // `slot_identity` maps main to the promoted game and a created slot to
         // itself.
         assert_eq!(slot_identity(MAIN_MATCH, MAIN_MATCH), MAIN_MATCH);
         assert_eq!(slot_identity(1, MAIN_MATCH), 1);
         assert_eq!(slot_identity(1, 3), 3);
+    }
+
+    /// The gate tells a missing registration apart from a wrong one, so the
+    /// refusal text can say the password is invalid instead of asking for one
+    /// the client already gave.
+    #[test]
+    fn the_password_gate_reports_missing_versus_wrong() {
+        let mut matches = [state::TffaMatch::default(); TOTAL_MATCH_SLOTS];
+        matches[MAIN_MATCH as usize].active = true;
+        matches[1].active = true;
+        assert!(matches[1].set_password(b"swordfish"));
+
+        let mut client_match = [MAIN_MATCH; MAX_CLIENTS];
+        client_match[2] = 1;
+        let mut pass_ok = [MAIN_MATCH; MAX_CLIENTS];
+        let mut given = [[0u8; MAX_TFFA_PASSWORD]; MAX_CLIENTS];
+        let mut given_len = [0u8; MAX_CLIENTS];
+
+        assert_eq!(
+            password_denial(
+                &matches,
+                &client_match,
+                MAIN_MATCH,
+                &pass_ok,
+                &given,
+                &given_len,
+                2
+            ),
+            Some(PasswordDenial::Missing)
+        );
+        assert!(
+            password_denial_text(Some(PasswordDenial::Missing))
+                .contains("use tffa_password <password>")
+        );
+
+        // A registered password that is not this match's is reported as
+        // wrong, not as missing.
+        given[2][..5].copy_from_slice(b"wrong");
+        given_len[2] = 5;
+        assert_eq!(
+            password_denial(
+                &matches,
+                &client_match,
+                MAIN_MATCH,
+                &pass_ok,
+                &given,
+                &given_len,
+                2
+            ),
+            Some(PasswordDenial::Wrong)
+        );
+        let text = password_denial_text(Some(PasswordDenial::Wrong));
+        assert!(text.contains("Wrong password"), "{text}");
+        assert!(text.contains("tffa_password"), "{text}");
+        assert!(text.contains("/team red|blue"), "{text}");
+
+        // The right registration passes, and an existing authorisation (the
+        // creator) is not invalidated by a later wrong registration.
+        given[2][..9].copy_from_slice(b"swordfish");
+        given_len[2] = 9;
+        assert_eq!(
+            password_denial(
+                &matches,
+                &client_match,
+                MAIN_MATCH,
+                &pass_ok,
+                &given,
+                &given_len,
+                2
+            ),
+            None
+        );
+        pass_ok[2] = 1;
+        given[2][..5].copy_from_slice(b"wrong");
+        given_len[2] = 5;
+        assert_eq!(
+            password_denial(
+                &matches,
+                &client_match,
+                MAIN_MATCH,
+                &pass_ok,
+                &given,
+                &given_len,
+                2
+            ),
+            None
+        );
+    }
+
+    /// `tffa_password` stores one exact password per client (D-034): it
+    /// replaces the previous one, and a too-long argument changes nothing.
+    #[test]
+    fn tffa_password_is_stored_per_client_and_never_truncated() {
+        let mut t = state::TffaState::default();
+        assert!(store_client_password(&mut t, 3, b"hunter2"));
+        assert_eq!(
+            client_password(&t.pass_given, &t.pass_given_len, 3),
+            b"hunter2"
+        );
+        assert!(store_client_password(&mut t, 3, b"second"));
+        assert_eq!(
+            client_password(&t.pass_given, &t.pass_given_len, 3),
+            b"second"
+        );
+        // Another client's registration is separate.
+        assert_eq!(client_password(&t.pass_given, &t.pass_given_len, 4), b"");
+        assert!(store_client_password(&mut t, 4, b"pw"));
+        assert_eq!(client_password(&t.pass_given, &t.pass_given_len, 4), b"pw");
+        // Too long: refused, the previous password is kept.
+        assert!(!store_client_password(
+            &mut t,
+            3,
+            &[b'x'; MAX_TFFA_PASSWORD + 1]
+        ));
+        assert_eq!(
+            client_password(&t.pass_given, &t.pass_given_len, 3),
+            b"second"
+        );
+        // Out-of-range slots are refused.
+        assert!(!store_client_password(&mut t, MAX_CLIENTS, b"pw"));
     }
 
     /// The verbose client-command log must never contain a match password.
@@ -7322,23 +7507,23 @@ mod tests {
             &b"tffa_create ***"[..]
         );
         assert_eq!(
-            redact_client_command(b"tffa_join 3 hunter2"),
-            &b"tffa_join 3 ***"[..]
+            redact_client_command(b"tffa_password hunter2"),
+            &b"tffa_password ***"[..]
         );
         // Tokenisation matches the engine's `Cmd_TokenizeString`: the original
         // separators survive in the log line, and a quoted password (which may
         // contain spaces) is redacted as a whole.
         assert_eq!(
-            redact_client_command(b"tffa_join\t3\thunter2"),
-            &b"tffa_join\t3\t***"[..]
+            redact_client_command(b"tffa_password\t\thunter2"),
+            &b"tffa_password\t\t***"[..]
         );
         assert_eq!(
             redact_client_command(b"tffa_create \"my pass\""),
             &b"tffa_create ***"[..]
         );
         assert_eq!(
-            redact_client_command(b"tffa_join 3 \"my pass\" // note"),
-            &b"tffa_join 3 *** // note"[..]
+            redact_client_command(b"tffa_password \"my pass\" // note"),
+            &b"tffa_password *** // note"[..]
         );
         // A comment can even swallow the argument, and then nothing is secret.
         assert_eq!(
@@ -7347,8 +7532,10 @@ mod tests {
         );
         // No password argument: unchanged, and no marker is invented.
         assert_eq!(redact_client_command(b"tffa_create"), &b"tffa_create"[..]);
-        assert_eq!(redact_client_command(b"tffa_join 3"), &b"tffa_join 3"[..]);
-        assert_eq!(redact_client_command(b"tffa_list"), &b"tffa_list"[..]);
+        assert_eq!(
+            redact_client_command(b"tffa_password"),
+            &b"tffa_password"[..]
+        );
         // Other commands are left alone, byte for byte (no UTF-8 assumption).
         assert_eq!(
             redact_client_command(b"say_team hunter2"),
@@ -7370,11 +7557,17 @@ mod tests {
         t.client_match[5] = 1;
         t.home[5] = 1;
         t.pass_ok[5] = 1;
+        assert!(store_client_password(&mut t, 5, b"pw-one"));
 
         reset_round_state(&mut t, true, 2);
         assert!(t.matches[1].active);
         assert!(t.matches[1].password_matches(b"pw-one"));
         assert_eq!(t.pass_ok[5], 1);
+        // The client's registered password is their own and survives too.
+        assert_eq!(
+            client_password(&t.pass_given, &t.pass_given_len, 5),
+            b"pw-one"
+        );
         // Slot 3 is above the live limit: the id is gone with its password.
         assert!(!t.matches[3].active);
         assert!(!t.matches[3].has_password());
@@ -7383,24 +7576,19 @@ mod tests {
         t.matches[1].active = true;
         assert!(t.matches[1].set_password(b"pw-one"));
         t.pass_ok[5] = 1;
+        assert!(store_client_password(&mut t, 5, b"pw-one"));
         reset_round_state(&mut t, false, 8);
         assert!(!t.matches[1].has_password());
         assert_eq!(t.pass_ok[5], MAIN_MATCH);
+        // A full map change drops the clients' registrations with the overlay.
+        assert_eq!(client_password(&t.pass_given, &t.pass_given_len, 5), b"");
     }
 
-    /// Reported bug: on a 32-slot server with 3 connected players, `tffa_list`
-    /// showed 32 in main because every free slot defaults to `MAIN_MATCH`.
-    /// Player counts are censused over connected clients only.
+    /// Reported bug: on a 32-slot server with 3 connected players, a match's
+    /// player count read 32 in main because every free slot defaults to
+    /// `MAIN_MATCH`. Counts are censused over connected clients only.
     #[test]
-    fn tffa_list_counts_only_connected_players() {
-        let mut matches = [state::TffaMatch::default(); TOTAL_MATCH_SLOTS];
-        matches[MAIN_MATCH as usize].active = true;
-        matches[MAIN_MATCH as usize].red = 5;
-        matches[MAIN_MATCH as usize].blue = 3;
-        matches[1].active = true;
-        matches[1].red = 2;
-        matches[1].blue = 1;
-
+    fn match_size_counts_only_connected_members() {
         // 29 free slots keep the default `MAIN_MATCH`; only 3 are connected.
         let mut table = [MAIN_MATCH; MAX_CLIENTS];
         let mut connected = [false; MAX_CLIENTS];
@@ -7414,13 +7602,6 @@ mod tests {
         connected[3] = true;
         connected[4] = true;
 
-        let out = render_match_list(8, MAIN_MATCH, &matches, &table, &connected);
-        assert!(out.contains("TFFA 0: 3 players, 5-3"), "{out}");
-        assert!(
-            !out.contains("TFFA 0: 32 players"),
-            "free slots must not count as main players: {out}"
-        );
-        assert!(out.contains("\nTFFA 1: 2 players, 2-1"), "{out}");
         assert_eq!(counted_match_size(MAIN_MATCH, &table, &connected), 3);
         assert_eq!(counted_match_size(1, &table, &connected), 2);
 
@@ -7430,8 +7611,7 @@ mod tests {
         for c in connected.iter_mut().take(3) {
             *c = true;
         }
-        let out = render_match_list(8, MAIN_MATCH, &matches, &table, &connected);
-        assert!(out.contains("TFFA 0: 3 players"), "{out}");
+        assert_eq!(counted_match_size(MAIN_MATCH, &table, &connected), 3);
     }
 
     #[test]
@@ -7484,8 +7664,9 @@ mod tests {
     /// Requested: joining another TFFA instance starts the mover's
     /// `proxy_sv_enableEndGameStats` sheet from zero — no kills, deaths or
     /// damage carried over, in either direction — and the scoreboard's
-    /// per-match score copy starts at zero. `cmd_join` performs this through
-    /// `assign_client_instance` (`reset_client_stats` + assignment).
+    /// per-match score copy starts at zero. The spectated-instance move
+    /// performs this through `assign_client_instance` (`reset_client_stats` +
+    /// assignment).
     #[test]
     fn joining_another_instance_resets_end_game_stats() {
         use crate::state::{ClientEntry, GameStats};

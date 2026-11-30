@@ -156,7 +156,9 @@ pub fn client_match(client_num: i32) -> u8 {
 }
 
 /// What a viewer sees: their own match, else the followed player's match
-/// (spectator follow adopts the target's instance).
+/// (spectator follow adopts the target's instance). The TFFA per-frame follow
+/// pass also writes that instance into the follower's own assignment (D-034),
+/// so free-roam keeps it.
 pub fn effective_match(viewer: i32) -> u8 {
     if !(0..MAX_CLIENTS as c_int).contains(&viewer) {
         return MAIN_MATCH;
@@ -1173,12 +1175,13 @@ pub(crate) fn reset_slot_stats(client_num: c_int) {
     reset_game_scores(client_num);
 }
 
-/// The proxy-side part of a match move shared by `cmd_join`/`cmd_create`:
-/// assign the client to `id` (both its runtime slot and its identity), clear
-/// its per-match score copy and clear its `proxy_sv_enableEndGameStats`
-/// row/column and team counters (see `reset_client_stats`). The game-side
-/// `PERS_SCORE`/`PERS_KILLED` reset is separate (`reset_game_scores`, needs the
-/// located entities). Pure so the join move is unit-tested.
+/// The proxy-side part of a match move shared by `tffa_create` and the
+/// watched-instance `/team` join (D-034): assign the client to `id` (both its
+/// runtime slot and its identity), clear its per-match score copy and clear its
+/// `proxy_sv_enableEndGameStats` row/column and team counters (see
+/// `reset_client_stats`). The game-side `PERS_SCORE`/`PERS_KILLED` reset is
+/// separate (`reset_game_scores`, needs the located entities). Pure so the join
+/// move is unit-tested.
 pub(crate) fn assign_client_instance(
     client_match: &mut [u8; MAX_CLIENTS],
     home: &mut [u8; MAX_CLIENTS],
@@ -1200,9 +1203,10 @@ pub(crate) fn assign_client_instance(
 /// The end-game-stats half of `reset_slot_stats` (`proxy_sv_enableEndGameStats`):
 /// clear the mover's whole row (what they did to others) and whole column
 /// (what others did to them), and their team counters. This is what
-/// `cmd_join`/`cmd_create`/`cmd_leave` run on an instance switch, so a player
-/// carries no kills, deaths or damage from the match they just left into the
-/// next match's final sheet. Pure over the client table for the join test.
+/// `tffa_create` and the spectated-instance `/team` move run on an instance
+/// switch, so a player carries no kills, deaths or damage from the match they
+/// just left into the next match's final sheet. Pure over the client table for
+/// the join test.
 pub(crate) fn reset_client_stats(clients: &mut [crate::state::ClientEntry], client_num: c_int) {
     if !(0..MAX_CLIENTS as c_int).contains(&client_num) {
         return;

@@ -417,7 +417,13 @@ mod tests {
             assert!(is_chat_command(&command.to_ascii_uppercase()));
         }
         // Prefixes, suffixes and other player commands are untouched.
-        for command in [&b""[..], b"say_team2", b"admin_say", b"kill", b"tffa_list"] {
+        for command in [
+            &b""[..],
+            b"say_team2",
+            b"admin_say",
+            b"kill",
+            b"tffa_password",
+        ] {
             assert!(!is_chat_command(command));
         }
     }

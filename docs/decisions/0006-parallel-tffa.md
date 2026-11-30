@@ -50,7 +50,10 @@ back to the main game (its `enabled()` gate is skipped the same way, so a
 match can be left after the cvar/gametype changed under it). *Amended
 2026-11-05: the separate `tffa_leave` command was removed; `tffa_join 0`
 covers it. Amended 2026-11-25: the bare `tffa` alias was removed; use
-`tffa_list`.*
+`tffa_list`. Amended 2026-11-30 (D-034): `tffa_join` and `tffa_list` are
+removed; a match is entered by following one of its players and typing
+`/team red|blue`, and `tffa_password <password>` registers a protected
+match's password. `tffa_create` is unchanged.*
 
 ### D-006.2 — Damage gating in the existing wrappers
 
@@ -1345,6 +1348,16 @@ which authorises in place because its runtime slot
 is main and `main_origin` names the match. Likewise, a spectator already in a
 protected match uses the same `tffa_join <id> <password>` form instead of
 travelling again, and the `SetTeam` refusal message now names that form.
+
+*Amendment (2026-11-30, user directive, D-034):* `tffa_join`/`tffa_list` are
+removed. A match is entered only by following one of its players and typing
+`/team red|blue`; `tffa_password <password>` is back and registers the password
+**on the client**, which the `SetTeam` gate compares with whichever match the
+client is in (including a promoted game under `main_origin`). It may be given
+before the move (while following) or in the match. The rest of this section is
+the 2026-11-03 record and is kept as history; where it names
+`tffa_join <id> <password>`, read `tffa_password <password>` followed by
+`/team red|blue`.
 
 - Creating with a password joins the creator to their side as before and
   authorises them; creating without one is an open match, exactly as before.

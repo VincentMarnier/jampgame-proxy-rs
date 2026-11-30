@@ -1,13 +1,13 @@
 #!/bin/sh
 # A6: end-to-end check of `/team red` from a spectator watching a TFFA instance.
 #
-# Runs linuxjampded + the Rust proxy in the i386 runtime container with four
+# Runs linuxjampded + the Rust proxy in the i386 runtime container with seven
 # synthetic JA MP clients (the A2 protocol client). Two matches are created,
 # two spectators follow one player each, and the run checks that an explicit
 # team request moves them into the match they are watching (not the match their
-# own assignment still points at); a password-protected match answers with the
-# `tffa_join <id> <password>` invite and the same client then unlocks it and
-# joins a team.
+# own assignment still points at); a password-protected match refuses the team
+# and asks for `tffa_password`, and the same client then registers it and joins
+# a team.
 #
 # Usage:
 #   tools/runtime/a6_tffa_spectate_join.sh

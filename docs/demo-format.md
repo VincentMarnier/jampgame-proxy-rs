@@ -1319,7 +1319,7 @@ A **join notice** is printed to every first-time non-bot connect as one framed
 block: a rule, the proxy version, then (when downloads are on) `Demos: browse
 and download them at <page>`, then `Client commands:` followed by one line per
 command available on the server, each with a short explanation
-(`/ignore`/`/unignore`, `/tffa_create`/`/tffa_join`/`/tffa_list`, `/netStatus`,
+(`/ignore`/`/unignore`, `/tffa_create`/`/tffa_password`, `/netStatus`,
 `/callvote coinflip`), and a closing rule. It is console text, one `print` per
 line, and the reconnect after a map change does not repeat it (`first_time` is
 false). There is no in-game `/demos` command any more; the page is the only

@@ -10,18 +10,28 @@ Scenario (D-006, the follow-spectate join):
   second `team blue` right after is refused by the base 5-second team-switch
   debounce.
 - `Delta` sends `team red`: match 2 is protected, so the `SetTeam` password
-  gate must answer with the `tffa_join 2 <password>` invite (and Delta must not
-  be put on main's red team). `tffa_join 2 hunter2` then unlocks it and a
-  second `team red` joins match 2.
+  gate must answer with the `tffa_password <password>` invitation (and Delta
+  must not be put on a team). `tffa_password wrongpw` is called out as wrong,
+  a second `team red` is refused as wrong, then `tffa_password hunter2` is
+  accepted and a later `team red` joins match 2.
+- `Foxtrot` follows `Alpha`, free-roams in match 1 (`team spectator`), then
+  follows `Echo` in main: following binds him to TFFA 1, and following a main
+  player moves him back to TFFA 0.
+- `Foxtrot` creates a match, `Echo` follows and spectates it, then `Foxtrot`
+  goes spectator: the match has no player in game, is deleted, and both return
+  to TFFA 0 (`Golf` stays in main and observes their base names).
 
 Observables:
-- `tffa_list` counts (match 0 main, 1, 2), so a moved spectator shows up in the
-  watched match instead of main.
 - The per-viewer `CS_PLAYERS` strings: before the move a player in another match
   is demoted to `(TFFA N)`/`t=3`; after the move the watched player is base
   (`n=<name>`, `t=1|2`) from the follower's view, and the moved spectator is no
   longer prefixed from the watched match's players' view.
-- The invite print reaches Delta.
+- Delta stays a spectator in match 2 after the refusal, then joins its red team
+  after registering the password.
+- The invitation and acceptance prints reach Delta.
+- Foxtrot's free roam keeps Alpha base; following Echo makes Alpha the
+  `(TFFA 1) Alpha` outsider; after the empty match closes, Golf sees Foxtrot
+  and Echo base again in TFFA 0.
 
 Usage (inside the i386 runtime container, see a6_tffa_spectate_join.sh):
     python3 /rt/a6_tffa_spectate_join.py
@@ -33,7 +43,6 @@ from __future__ import annotations
 import argparse
 import os
 import random
-import re
 import subprocess
 import sys
 import time
@@ -207,27 +216,6 @@ def player_field(info, key):
     return info_pairs(info).get(key)
 
 
-def tffa_lists(client):
-    """Texts of every `tffa_list` reply this client received."""
-    return [text for text in print_texts(client) if text.startswith("Matches:")]
-
-
-def match_counts(text):
-    """`{id: (players, red, blue)}` from one `tffa_list` reply."""
-    counts = {}
-    for line in text.splitlines():
-        match = re.match(
-            r"(?:TFFA )?(\d+)(?: \(main\))?: (\d+) players, (-?\d+)-(-?\d+)", line
-        )
-        if match:
-            counts[int(match.group(1))] = (
-                int(match.group(2)),
-                int(match.group(3)),
-                int(match.group(4)),
-            )
-    return counts
-
-
 def run(*, port, engine, gamedata, artifacts, duration):
     log_path = os.path.join(artifacts, "a6_tffa_spectate_join_server.log")
     server = TffaServer(engine, port, 20, gamedata, log_path)
@@ -237,18 +225,30 @@ def run(*, port, engine, gamedata, artifacts, duration):
 
         rng = random.Random(13)
         clients = {}
-        for name in ("Alpha", "Bravo", "Charlie", "Delta"):
-            link = a2.Link(("127.0.0.1", port), rng=rng)
+        for index, name in enumerate(
+            ("Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf")
+        ):
+            # Distinct loopback sources keep the out-of-band per-address rate
+            # bucket from dropping the later handshakes (they are one bucket
+            # when all six use 127.0.0.1).
+            link = a2.Link(
+                ("127.0.0.1", port),
+                rng=rng,
+                source_ip=f"127.0.0.{index + 1}",
+            )
             client = TestClient(
                 name, link, tn=0, fps=60, maxpackets=30, snaps=20, lan=False
             )
             client.start_connect(time.monotonic() * 1000.0)
             clients[name] = client
-        alpha, bravo, charlie, delta = (
+        alpha, bravo, charlie, delta, echo, foxtrot, golf = (
             clients["Alpha"],
             clients["Bravo"],
             clients["Charlie"],
             clients["Delta"],
+            clients["Echo"],
+            clients["Foxtrot"],
+            clients["Golf"],
         )
 
         steps = [
@@ -260,18 +260,55 @@ def run(*, port, engine, gamedata, artifacts, duration):
             ),
             (5.0, "follow1", lambda now: charlie.send_command("follow Alpha", now)),
             (5.2, "follow2", lambda now: delta.send_command("follow Bravo", now)),
-            (7.5, "list-before", lambda now: alpha.send_command("tffa_list", now)),
+            (
+                5.4,
+                "foxtrot-follow",
+                lambda now: foxtrot.send_command("follow Alpha", now),
+            ),
+            (
+                7.0,
+                "foxtrot-free",
+                lambda now: foxtrot.send_command("team spectator", now),
+            ),
             (8.5, "charlie-join", lambda now: charlie.send_command("team red", now)),
             (9.5, "charlie-retry", lambda now: charlie.send_command("team blue", now)),
             (9.0, "delta-join", lambda now: delta.send_command("team red", now)),
-            (11.0, "list-mid", lambda now: alpha.send_command("tffa_list", now)),
+            (
+                10.0,
+                "foxtrot-follow-main",
+                lambda now: foxtrot.send_command("follow Echo", now),
+            ),
             (
                 12.0,
-                "delta-unlock",
-                lambda now: delta.send_command(f"tffa_join 2 {PASSWORD}", now),
+                "delta-password-wrong",
+                lambda now: delta.send_command("tffa_password wrongpw", now),
             ),
-            (16.5, "delta-join-2", lambda now: delta.send_command("team red", now)),
-            (18.0, "list-after", lambda now: alpha.send_command("tffa_list", now)),
+            (
+                14.1,
+                "delta-join-wrong",
+                lambda now: delta.send_command("team red", now),
+            ),
+            (
+                16.5,
+                "delta-password",
+                lambda now: delta.send_command(f"tffa_password {PASSWORD}", now),
+            ),
+            (
+                14.3,
+                "foxtrot-create",
+                lambda now: foxtrot.send_command("tffa_create", now),
+            ),
+            (
+                15.3,
+                "echo-follow-foxtrot",
+                lambda now: echo.send_command("follow Foxtrot", now),
+            ),
+            (19.2, "delta-join-2", lambda now: delta.send_command("team red", now)),
+            (
+                19.5,
+                "foxtrot-leave",
+                lambda now: foxtrot.send_command("team spectator", now),
+            ),
         ]
 
         period = 1000.0 / 60.0
@@ -319,47 +356,70 @@ def run(*, port, engine, gamedata, artifacts, duration):
             f"Charlie follows Alpha and sees him base: {charlie_alpha!r}",
         )
 
-        lists = tffa_lists(alpha)
-        check(len(lists) >= 3, f"Alpha received {len(lists)} tffa_list replies")
-        if len(lists) >= 3:
-            before, mid, after = lists[0], lists[1], lists[2]
-            print(f"--- list before: {before!r}")
-            print(f"--- list mid:    {mid!r}")
-            print(f"--- list after:  {after!r}")
-            b, m, a = match_counts(before), match_counts(mid), match_counts(after)
-            # Two players created their matches; both spectators are still in
-            # main when the first list is taken.
-            check(b.get(0, (0,))[0] == 2, f"before: main holds both spectators: {b}")
-            check(b.get(1, (0,))[0] == 1, f"before: match 1 has Alpha: {b}")
-            check(b.get(2, (0,))[0] == 1, f"before: match 2 has Bravo: {b}")
-            check(
-                any(
-                    line.startswith("2: ") and "[password]" in line
-                    for line in before.splitlines()
-                ),
-                "before: match 2 is marked [password]",
-            )
-            # Charlie travelled into match 1 and joined red; Delta travelled to
-            # match 2 but was refused the team (password) and stays a spectator
-            # there, i.e. it still counts as a member of match 2.
-            check(m.get(0, (0,))[0] == 0, f"mid: main is empty: {m}")
-            check(m.get(1, (0,))[0] == 2, f"mid: match 1 has Alpha + Charlie: {m}")
-            check(m.get(2, (0,))[0] == 2, f"mid: match 2 has Bravo + Delta: {m}")
-            # Delta unlocked the password and joined a team of match 2.
-            check(a.get(0, (0,))[0] == 0, f"after: main is still empty: {a}")
-            check(a.get(1, (0,))[0] == 2, f"after: match 1 has Alpha + Charlie: {a}")
-            check(a.get(2, (0,))[0] == 2, f"after: match 2 has Bravo + Delta: {a}")
+        # Requirement: following Alpha puts Foxtrot in TFFA 1 at once, so after
+        # he stops following and free-roams he is still in TFFA 1 and Alpha is
+        # still base (an outsider would be `(TFFA 1) Alpha` with t=3).
+        foxtrot_free_alpha = player_info(
+            foxtrot, "Alpha", before=fired_at.get("foxtrot-follow-main")
+        )
+        check(
+            foxtrot_free_alpha is not None
+            and player_field(foxtrot_free_alpha, "n") == "Alpha"
+            and player_field(foxtrot_free_alpha, "t") == "1",
+            f"Foxtrot free-roams in TFFA 1 after following Alpha: "
+            f"{foxtrot_free_alpha!r}",
+        )
+        # Requirement: following a player of TFFA 0 afterwards moves Foxtrot
+        # back: Alpha is now the prefixed outsider.
+        foxtrot_outside_alpha = player_info(
+            foxtrot, "(TFFA 1) Alpha", before=fired_at.get("delta-join-2")
+        )
+        check(
+            foxtrot_outside_alpha is not None
+            and player_field(foxtrot_outside_alpha, "t") == "3",
+            f"Foxtrot is back in TFFA 0 after following Echo: "
+            f"{foxtrot_outside_alpha!r}",
+        )
 
-        # The password invite reached Delta through the SetTeam gate.
+        # Delta travelled to match 2 but was refused the team (password) and
+        # stayed a spectator there until registering the password. Its own view
+        # carries the base name and the spectator team.
+        delta_before = player_info(
+            delta, "Delta", before=fired_at.get("delta-password")
+        )
+        check(
+            delta_before is not None
+            and player_field(delta_before, "n") == "Delta"
+            and player_field(delta_before, "t") == "3",
+            f"Delta is a spectator in match 2 before the password: {delta_before!r}",
+        )
+
+        # The password invitation reached Delta through the SetTeam gate.
         texts = print_texts(delta)
         invite = [
             text
             for text in texts
-            if "password protected" in text and "tffa_join 2 <password>" in text
+            if "password protected" in text and "tffa_password <password>" in text
         ]
-        check(bool(invite), f"Delta got the tffa_join 2 <password> invite: {invite!r}")
-        accepted = [text for text in texts if "Password accepted" in text]
-        check(bool(accepted), f"Delta unlocked match 2: {accepted!r}")
+        check(
+            bool(invite),
+            f"Delta got the tffa_password <password> invitation: {invite!r}",
+        )
+        accepted = [text for text in texts if "Password accepted for match 2" in text]
+        check(bool(accepted), f"Delta registered match 2's password: {accepted!r}")
+        # A wrong `tffa_password` is called out immediately, and a later team
+        # request with it is refused as wrong (not as a missing password).
+        wrong_registration = [
+            text for text in texts if text.startswith("Wrong password for match 2")
+        ]
+        check(
+            bool(wrong_registration),
+            f"Delta was told his tffa_password was wrong: {wrong_registration!r}",
+        )
+        wrong_join = [
+            text for text in texts if text.startswith("Wrong password for this match")
+        ]
+        check(bool(wrong_join), f"Delta's wrong-password join was refused: {wrong_join!r}")
 
         # After the move Bravo sees Delta in his own match: no prefix, still a
         # spectator before the unlock and a playing team after it.
@@ -371,10 +431,18 @@ def run(*, port, engine, gamedata, artifacts, duration):
             f"Delta is in match 2 and playing, as seen from Bravo: "
             f"{bravo_delta_after!r}",
         )
-        charlie_texts = print_texts(charlie)
+        # Charlie's immediate second join was refused by the base 5-second
+        # team-switch debounce, so he is still on match 1's red team. (The
+        # stock refusal text comes from the server language table and is not
+        # stable across gamedata, so assert the outcome, not its wording.)
+        charlie_after_retry = player_info(
+            alpha, "Charlie", before=fired_at.get("delta-password")
+        )
         check(
-            any("May not switch teams more than once per 5 seconds" in text for text in charlie_texts),
-            f"Charlie's immediate second join hit the 5 s debounce: {charlie_texts!r}",
+            charlie_after_retry is not None
+            and player_field(charlie_after_retry, "t") == "1",
+            f"Charlie's second join did not switch teams: "
+            f"{charlie_after_retry!r}",
         )
         alpha_charlie = player_info(alpha, "Charlie")
         check(
@@ -383,6 +451,26 @@ def run(*, port, engine, gamedata, artifacts, duration):
             and player_field(alpha_charlie, "t") == "1",
             f"Charlie is in match 1 and playing, as seen from Alpha: "
             f"{alpha_charlie!r}",
+        )
+
+        # Requirement: Foxtrot created a match that Echo then spectated; when
+        # Foxtrot left it there was no player in game, so it was deleted and
+        # both returned to TFFA 0. Golf stayed in TFFA 0 the whole time, so the
+        # two of them are base there (not `(TFFA N)` outsiders).
+        golf_foxtrot = player_info(golf, "Foxtrot")
+        check(
+            golf_foxtrot is not None
+            and player_field(golf_foxtrot, "n") == "Foxtrot"
+            and player_field(golf_foxtrot, "t") == "3",
+            f"Foxtrot is back in TFFA 0 after his empty match closed: "
+            f"{golf_foxtrot!r}",
+        )
+        golf_echo = player_info(golf, "Echo")
+        check(
+            golf_echo is not None
+            and player_field(golf_echo, "n") == "Echo"
+            and player_field(golf_echo, "t") == "3",
+            f"Echo returned to TFFA 0 with the closed match: {golf_echo!r}",
         )
 
         print("RESULT:", "PASS" if ok else "FAIL")
@@ -399,7 +487,7 @@ def main():
     parser.add_argument("--gamedata", default="/srv/jka/gamedata")
     parser.add_argument("--artifacts", default="/srv/jka/artifacts")
     parser.add_argument("--port", type=int, default=29130)
-    parser.add_argument("--duration", type=float, default=21.0)
+    parser.add_argument("--duration", type=float, default=24.0)
     args = parser.parse_args()
     sys.exit(
         run(

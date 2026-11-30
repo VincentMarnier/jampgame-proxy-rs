@@ -25,8 +25,9 @@ not concern them.
 
 The notice is reached from three places:
 
-- `SetTeam` (`g_cmds.c:914`), which is how `tffa_join`/`tffa_create`/a player's
-  `/team` move a client between teams and matches;
+- `SetTeam` (`g_cmds.c:914`), which is how `tffa_create` and the spectated
+  `/team` join (formerly `tffa_join`, D-034) move a client between teams and
+  matches;
 - `G_InitSessionData` on a first-time connect (`g_session.c:199,221`);
 - `ClientConnect` itself for every connect of a team player
   (`g_client.c:2347-2350`, also the `map_restart` reconnect burst).
@@ -44,7 +45,8 @@ emitted in.
    - the pristine `SetTeam` body in the `SetTeam` wrapper
      (`teamlock::set_team`);
    - the pristine `SetTeam` trampoline helper (`tffa::set_client_team`, used by
-     `tffa_join`/`tffa_create`, the match-close and shuffle paths);
+     `tffa_create`, the spectated `/team` join (formerly `tffa_join`, D-034),
+     the match-close and shuffle paths);
    - the whole `GAME_CLIENT_CONNECT` forward (first-time connect, bot connect
      and the `map_restart` reconnect burst).
 2. In the `G_SEND_SERVER_COMMAND` trap, a broadcast (`clientNum < 0`) `cp`

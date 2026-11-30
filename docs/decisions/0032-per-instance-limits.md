@@ -172,7 +172,8 @@ plays the announcers; a real countdown needs a client mod. The client's
 `CG_Init`, so a viewer who switches matches may miss an already-fired warning;
 the timer is unaffected.
 
-`tffa_list` shows each match's `fl`/`tl`.
+The match's `fl`/`tl` are no longer listed by a player command
+(`tffa_list` was removed by D-034); they drive the per-viewer `CS_SERVERINFO`.
 
 ## Consequences
 

@@ -845,11 +845,12 @@ pub struct TffaState {
     pub client_match: [u8; MAX_CLIENTS],
     /// The TFFA id each client belongs to (`0` = main), independent of the slot
     /// their game currently runs in. It changes only on an explicit instance
-    /// move (`tffa_create`/`tffa_join`/`tffa_join 0`, or a closed match returning
-    /// them to main), never when a match is promoted into the main slot or when
-    /// the client picks a team. A `map_restart` returns every client to this id
-    /// (`tffa::reset_round_state`), so TFFA 0 stays TFFA 0 and TFFA 1 stays
-    /// TFFA 1 even after a promotion moved their games around (D-006.11).
+    /// move (`tffa_create`, a watched instance's `/team red|blue`, or a closed
+    /// match returning them to main), never when a match is promoted into the
+    /// main slot or when the client picks a team. A `map_restart` returns every
+    /// client to this id (`tffa::reset_round_state`), so TFFA 0 stays TFFA 0
+    /// and TFFA 1 stays TFFA 1 even after a promotion moved their games around
+    /// (D-006.11).
     pub home: [u8; MAX_CLIENTS],
     /// The TFFA **identity** each client has given the password of, or
     /// `MAIN_MATCH` for none. Only a protected match consumes it: a client may
@@ -860,6 +861,17 @@ pub struct TffaState {
     /// Identity-keyed rather than slot-keyed so it survives a promotion
     /// (D-006.11).
     pub pass_ok: [u8; MAX_CLIENTS],
+    /// The password each client registered with `tffa_password` (D-034),
+    /// copied into `pass_given_len` bytes of the row. It belongs to the
+    /// **client**, not to a match: when the client asks to play (by
+    /// spectating a match and typing `/team red|blue`) the SetTeam gate
+    /// compares it with whichever match it is currently in, so the same
+    /// registration works for a match it has not travelled to yet and survives
+    /// a promotion. Empty = none. Cleared on disconnect or a fresh client in
+    /// the slot, on a full map change and on a disable; carried across a
+    /// `map_restart` like the matches it may open.
+    pub pass_given: [[u8; crate::tffa::MAX_TFFA_PASSWORD]; MAX_CLIENTS],
+    pub pass_given_len: [u8; MAX_CLIENTS],
     /// The TFFA id whose game currently runs in the **main slot** (D-006.11).
     /// A finished main game is replaced by the lowest-id still-played created
     /// match, whose members are runtime-assigned to main (`client_match = 0`)
@@ -1101,6 +1113,8 @@ impl Default for TffaState {
             client_match: [0; MAX_CLIENTS],
             home: [0; MAX_CLIENTS],
             pass_ok: [0; MAX_CLIENTS],
+            pass_given: [[0; crate::tffa::MAX_TFFA_PASSWORD]; MAX_CLIENTS],
+            pass_given_len: [0; MAX_CLIENTS],
             main_origin: crate::tffa::MAIN_MATCH,
             player_score: [0; MAX_CLIENTS],
             frame_stamp: 0,
@@ -1573,7 +1587,8 @@ fn duel_after_reset(previous: Option<&DuelState>, restart: bool) -> DuelState {
 /// of the round that just ended only for a `map_restart`: which created matches
 /// were open, which id each client belongs to (its `home`, which survives a
 /// promotion, D-006.11), the rosters a finished game remembers (D-006.10), and
-/// each match's password with the clients that had given it (D-006.15).
+/// each match's password with the clients that had given it (D-006.15), and
+/// each client's registered `tffa_password` (D-034).
 /// The runtime-only `main_origin` is not carried: after the restart the main
 /// slot hosts its own id (0) again.
 ///
@@ -1611,6 +1626,11 @@ fn tffa_after_reset(previous: Option<&TffaState>, restart: bool) -> TffaState {
     fresh.client_match = previous.client_match;
     fresh.home = previous.home;
     fresh.pass_ok = previous.pass_ok;
+    // A client's registered password is their own (D-034): a `map_restart`
+    // keeps it with the matches it may open, so the group does not have to
+    // register it again.
+    fresh.pass_given = previous.pass_given;
+    fresh.pass_given_len = previous.pass_given_len;
     fresh
 }
 

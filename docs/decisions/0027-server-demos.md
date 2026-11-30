@@ -486,7 +486,7 @@ block: a top rule, the version line, then
    `Demos: browse and download them at <page>`;
 2. `Client commands:` followed by one line per command available on this
    server, each with a short explanation: `/ignore`/`/unignore`,
-   `/tffa_create`/`/tffa_join`/`/tffa_list`, `/netStatus` and
+   `/tffa_create`/`/tffa_password`, `/netStatus` and
    `/callvote coinflip`, each present only while its feature is enabled;
 
 and a closing rule. The lines are sent as `print` (console text, never chat),

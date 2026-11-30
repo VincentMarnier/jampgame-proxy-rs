@@ -97,6 +97,7 @@ class Link:
         jitter_ms=0.0,
         delay_ms=0.0,
         rng=None,
+        source_ip="0.0.0.0",
     ):
         self.server_addr = server_addr
         self.loss_up = loss_up
@@ -105,7 +106,7 @@ class Link:
         self.delay_ms = delay_ms
         self.rng = rng or random.Random(1)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("0.0.0.0", 0))
+        self.sock.bind((source_ip, 0))
         self.sock.connect(server_addr)
         self.sock.setblocking(False)
         self.inbox = []  # (deliver_at_ms, datagram)

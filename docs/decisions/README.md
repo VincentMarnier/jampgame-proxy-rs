@@ -204,3 +204,7 @@
   markers per viewer (`pm_type = PM_INTERMISSION`, `STAT_CLIENTS_READY`,
   `CS_INTERMISSION`, `DeathmatchScoreboardMessage`), the stock ready/exit rule
   scoped to the match, and a local restart of that match only.
+- `0034-spectate-only-join.md` — a spectate-only TFFA join: `tffa_join` and
+  `tffa_list` are removed, an instance is entered by following one of its
+  players and typing `/team red|blue`, and `tffa_password <password>` registers
+  the password a protected match's team join then uses.

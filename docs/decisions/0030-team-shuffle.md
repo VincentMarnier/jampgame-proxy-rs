@@ -32,8 +32,9 @@ coinflip`):
   (`proxy_teamshuffle <n>`) is therefore seen by the existing
   `G_SEND_CONSOLE_COMMAND` hook.
 - The player-teleport primitive is the pristine `SetTeam` trampoline
-  (`tffa::set_client_team`), already used by `tffa_create`/`tffa_join`, the
-  instance close path and the live-disable path. `/ready` is a new
+  (`tffa::set_client_team`), already used by `tffa_create`, the spectated
+  `/team` join (formerly `tffa_join`, D-034), the instance close path and the
+  live-disable path. `/ready` is a new
   proxy-owned command; the pristine game has no `ready` command.
 - Parallel matches use the existing assignment slate (`client_match`, `home`,
   `player_score`), `realize_instance` for per-instance worlds and the existing
@@ -130,9 +131,10 @@ that preference is confirmed.
   the map's per-instance world capacity. A map that cannot duplicate its
   interactive entities falls back to the main game.
 - The vote's team size is the authority for the games it creates;
-  `proxy_parallel_tffas_maxGroupSize` keeps governing later `tffa_create`/
-  `tffa_join` capacity. A voted size above that cvar's half therefore fills
-  the match directly, and denies further joins until players leave.
+  `proxy_parallel_tffas_maxGroupSize` keeps governing later `tffa_create` and
+  spectated `team` joins (formerly `tffa_join`, D-034). A voted size above that
+  cvar's half therefore fills the match directly, and denies further joins
+  until players leave.
 - Bots never type `/ready`, so they stay spectators (the game may still make
   them auto-join a team; the second evacuation at placement undoes it).
 - The 30-second window and the ten-second warning are fixed constants; only the

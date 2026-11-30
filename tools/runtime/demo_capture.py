@@ -275,7 +275,7 @@ class Capture:
                 if self.verbose:
                     print("entered the world")
             # Reliable client commands (test control: `tffa_create`,
-            # `tffa_join`, `team red`, ...), spaced out after the gamestate.
+            # `tffa_password`, `team red`, ...), spaced out after the gamestate.
             commands = commands or []
             if (
                 commands
