@@ -998,7 +998,7 @@ With `proxy_parallel_tffas_enable 1` (GT_TEAM only), players self-organize into
 parallel matches on the same map: `tffa_create` opens a match, puts the
 creator on its smaller side (red when it is empty) and joins it,
 `tffa_join <id>` switches matches (`tffa_join 0` returns to the main
-game) and `tffa_list` shows them.
+game) and `tffa_list` shows them (with each match's `fl`/`tl` limits).
 `tffa_create <password>` opens a **password-protected** match,
 `tffa_join <id> <password>` joins one to play, and the same
 `tffa_join <id> <password>` unlocks the teams of a match you are already
@@ -1038,36 +1038,55 @@ spectator's `say_team` reaches the spectators of every match (how people
 watching different games talk to each other). The stock join notice
 (`X joined the red team`, a big centre print) stays inside the match it
 announces too: joining another match does not interrupt yours, while your own
-match still sees its players join, leave to spectator and come back. Every
-match shares the server's own `fraglimit` independently (the global team scores
-are kept neutralised so the pristine win check never fires early); when a match
-hits it, the match keeps playing for one second with its damage void — the base
-game's fraglimit delay, so the last kill is not followed by an instant
-teleport — and then its members are moved to spectator and may join another
-match. The finished match remembers its group (who played and for which team):
-if those players do not start playing in another match, the next `map_restart`
-brings the match back with them in it. A player who starts playing in another
-match (red/blue there, main included) is forgotten by the old one.
-`timelimit` is global: at the limit each match ends unless it is tied, and a
-tied match keeps playing (sudden death) until a frag separates the teams
-(an untied match ends through the same one-second damage-void window).
-When a tied match keeps the map alive, a finished untied match's members are
-moved to spectator as usual. When **no** tied match with players remains, the
-whole map ends instead: every match keeps its players and tallies through the
-final scoreboard — so each player reads their own instance's result instead of
-being sent to main — and the map then restarts normally.
-A `map_restart` keeps the matches: every player reconnects into the match and
-team they were in — including a match that had already finished, which is
-re-created from its remembered group and puts each player back on their old
-team — with that match's doors and triggers rebuilt, while the
-scores start from zero. A full map change starts everyone in the main game and
-drops every remembered match.
+match still sees its players join, leave to spectator and come back. Each match
+has its own rules: a new match starts with the server's current `fraglimit` and
+`timelimit` (`0` = no limit) and its own clock, started by its first playing
+player — a main slot nobody plays in does not start it, and the clock runs
+whether or not a time limit is set, because it is also the time the client
+shows. An admin can change them
+inside a match with `rcon fraglimit <n>`, `rcon timelimit <n>` or
+`rcon map_restart`; the command applies only to the match the admin is in or
+watching. From the server console those commands keep their global meaning
+(defaults for new matches, and the real map restart). Players can use
+`callvote fraglimit <n>`, `callvote timelimit <n>` and `callvote map_restart`:
+the stock vote box is shown only to that match's players and watchers, only
+their votes count (30 s window, a majority of the match's playing players —
+bots and spectators do not count), and the result applies to that match. Other
+votes (`map`, `kick`, …) stay global.
+The stock client follows each player's own match: the HUD timer counts that
+match's elapsed time, and the 5-min/1-min and one-frag announcers use that
+match's limits (`cg.time - cgs.levelStartTime`, `cgs.timelimit`,
+`cgs.fraglimit`, sent per viewer). The stock client has no "time left" field —
+it shows elapsed time plus the announcers; a real countdown needs a client mod.
+When a match hits its fraglimit or its own time limit, it keeps playing for one
+second with its damage void — the base game's fraglimit delay, so the last kill
+is not followed by an instant teleport — and then enters its **own
+intermission**: its players and watchers stay in it, the stock intermission
+scoreboard opens with the final tallies, and everyone readies with the normal
+attack/use key (five-second minimum, exit when all are ready, or ten seconds
+after the first ready). When that ends, only this match restarts: its tallies
+and clock reset, its players respawn and (for a created match) its doors and
+items are rebuilt. The other matches are never affected. A match tied at its
+own time limit keeps playing (sudden death) until a frag separates the teams.
+The main slot is an instance too: it enters the same intermission and restarts
+itself (scores and respawn only — its world is the real map), so a
+fraglimit/timelimit on main no longer reloads the map. The server `timelimit`
+remains the global map ceiling: at the limit each match ends unless it is tied,
+and a tied match keeps playing (sudden death) until a frag separates the teams;
+when **no** tied match with players remains, the whole map ends (a real global
+intermission, every player's own final board, then the map restart).
+A real `map_restart`/map change still keeps the matches open: every player
+reconnects into the match and team they were in (with its doors and triggers
+rebuilt) and the scores start from zero. A full map change starts everyone in
+the main game.
 `proxy_sv_lockTeamsAfterXSecs` works per match while TFFA is on: each instance
 is evaluated against its own roster and a join cancels only its own lock (see
 [Team lock](#team-lock)).
 `proxy_sv_teamSizeRules`
 keeps working: each match's own team size is used, and a rule applies when all
-matches being played have the same size (see [Per-team-size rules](#per-team-size-rules)).
+matches being played have the same size (see [Per-team-size rules](#per-team-size-rules));
+it seeds a new match's limits (and the global map ceiling), not the limits of
+matches already running — use the in-match rcon or vote for those.
 HUD team scores stay
 global (per-match HUD would need a client mod). Setting
 `proxy_parallel_tffas_enable` back to `0` closes every created match: its players are moved to spectator

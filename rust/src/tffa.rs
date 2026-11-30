@@ -12,13 +12,18 @@
 //! neutralised (see `on_add_score`) so pristine `CheckExitRules` never ends
 //! the server early, and the `scores` trap rewrite substitutes the per-player
 //! copies so alternative matches never show main-TFFA-era numbers. Every
-//! match shares the server's own `fraglimit`; `timelimit` stays global and
-//! ends everything.
+//! match carries its own fraglimit and time limit, seeded from the server's
+//! `fraglimit`/`timelimit` and changed in-place by an in-instance
+//! `rcon fraglimit`/`timelimit` or `callvote fraglimit`/`timelimit`
+//! (`map_restart` too) — D-032. The server `timelimit` stays the global map
+//! ceiling and, when it expires, still ends every untied match as before.
 //!
-//! A match that finishes remembers its roster (who played and for which team):
-//! its players are sent to spectator as before, and a `map_restart`
-//! re-creates the match and puts them back on those teams. Playing for another
-//! match forgets the old one (D-006.10).
+//! A match that reaches its limit enters its **own** intermission (D-033): it
+//! stays active with its final tallies and players, its players and watchers
+//! get the stock intermission board and ready up with the normal attack/use
+//! key, and the match then restarts locally (scores/clock reset, players
+//! respawned, a created instance's world rebuilt). Other matches keep playing
+//! throughout; a real `map_restart` still carries every open match.
 //!
 //! Isolation:
 //! - damage: `G_Damage`/`player_die` wrappers drop cross-match effects.
@@ -61,11 +66,15 @@ use core::ffi::{CStr, c_char, c_int};
 
 use crate::hooks::engine_sv::{read_i32, read_usize, write_i32};
 use crate::sdk::{
-    CON_CONNECTED, CON_DISCONNECTED, CS_PLAYERS, CS_SCORES1, CS_SCORES2, MAX_CLIENTS,
-    MAX_GENTITIES, MAX_TOKEN_CHARS, OFFSET_GCLIENT_PERS, OFFSET_GCLIENT_SESS,
+    BUTTON_ATTACK, BUTTON_USE_HOLDABLE, CON_CONNECTED, CON_DISCONNECTED, CS_INTERMISSION,
+    CS_LEVEL_START_TIME, CS_PLAYERS, CS_SCORES1, CS_SCORES2, CS_SERVERINFO, CS_VOTE_NO,
+    CS_VOTE_STRING, CS_VOTE_TIME, CS_VOTE_YES, MAX_CLIENTS, MAX_GENTITIES, MAX_STRING_CHARS,
+    MAX_TOKEN_CHARS, OFFSET_GCLIENT_PERS, OFFSET_GCLIENT_PS, OFFSET_GCLIENT_SESS,
     OFFSET_GENTITY_CLIENT, OFFSET_LEVEL_TEAM_SCORES_BLUE, OFFSET_LEVEL_TEAM_SCORES_RED,
-    OFFSET_PERS_CONNECTED, OFFSET_SESS_SESSION_TEAM, SIZEOF_GENTITY, TEAM_BLUE, TEAM_RED,
-    TEAM_SPECTATOR,
+    OFFSET_LEVEL_VOTE_DISPLAY_STRING, OFFSET_LEVEL_VOTE_NO, OFFSET_LEVEL_VOTE_TIME,
+    OFFSET_LEVEL_VOTE_YES, OFFSET_PERS_CMD, OFFSET_PERS_CONNECTED, OFFSET_PS_PM_TYPE,
+    OFFSET_PS_STATS, OFFSET_SESS_SESSION_TEAM, OFFSET_USERCMD_BUTTONS, PM_INTERMISSION, PM_NORMAL,
+    PM_SPECTATOR, SIZEOF_GENTITY, STAT_CLIENTS_READY, TEAM_BLUE, TEAM_RED, TEAM_SPECTATOR,
 };
 use crate::state::{self, CVAR_TFFA_ENABLE, CVAR_TFFA_MAX_GROUP_SIZE, CVAR_TFFA_MAX_MATCHES};
 
@@ -108,7 +117,7 @@ pub fn match_ending(match_id: u8) -> bool {
         s.tffa
             .matches
             .get(match_id as usize)
-            .is_some_and(state::TffaMatch::ending)
+            .is_some_and(|m| m.ending() || m.in_intermission())
     })
 }
 
@@ -189,13 +198,76 @@ pub fn damage_void_in(
         .any(|m| {
             matches
                 .get(m as usize)
-                .is_some_and(state::TffaMatch::ending)
+                .is_some_and(|m| m.ending() || m.in_intermission())
         })
 }
 
-/// Whether a per-match score has hit the shared `fraglimit`.
+/// Whether a per-match score has hit the fraglimit.
 pub fn fraglimit_hit(red: i32, blue: i32, fraglimit: i32) -> bool {
     fraglimit > 0 && (red >= fraglimit || blue >= fraglimit)
+}
+
+/// Per-match time limits are in minutes; `level.time` is milliseconds.
+const MS_PER_MINUTE: i32 = 60_000;
+/// Stock `VOTE_TIME` (`g_main.c`): how long a `callvote` stays open.
+const VOTE_TIME_MS: i32 = 30_000;
+/// Stock passed-vote execution delay (`level.voteExecuteTime = level.time + 3000`).
+const VOTE_EXECUTE_MS: i32 = 3_000;
+
+/// `TffaVote::kind` values (D-032).
+pub const VOTE_KIND_NONE: u8 = 0;
+pub const VOTE_KIND_FRAGLIMIT: u8 = 1;
+pub const VOTE_KIND_TIMELIMIT: u8 = 2;
+pub const VOTE_KIND_RESTART: u8 = 3;
+/// `TffaState::vote_shown` sentinel: this viewer has not been given a vote box.
+pub const VOTE_SHOWN_NONE: u8 = 0xFF;
+
+/// Whether a match's own clock passed `minutes`. `started_at == 0` (never
+/// played) and `minutes <= 0` (no per-match expiry; the clock still runs for
+/// the HUD) are never expired. The subtraction wraps like the duel round clock
+/// (`duel.rs`).
+pub fn clock_expired(started_at: i32, now: i32, minutes: i32) -> bool {
+    minutes > 0
+        && started_at != 0
+        && now.wrapping_sub(started_at) >= minutes.saturating_mul(MS_PER_MINUTE)
+}
+
+/// The clock value for the next frame: a match that has never been played
+/// starts its clock the first frame it has a playing client, and keeps it
+/// afterwards. Pure so "the clock starts with play, not with creation" is
+/// unit-tested (a match created ahead of time, or an idle main slot on a map
+/// that never restarts, must not start while empty).
+fn start_clock(started_at: i32, populated: bool, now: i32) -> i32 {
+    if started_at == 0 && populated {
+        // 0 means "clock not started"; `level.time` is far past 0 in play.
+        now.max(1)
+    } else {
+        started_at
+    }
+}
+
+/// The `fraglimit`/`timelimit` a **new** TFFA inherits (D-032): the server's
+/// limits at creation, so a server that already runs `fraglimit 30` /
+/// `timelimit 15` behaves as before, and an unconfigured `0/0` server gives
+/// every match unlimited defaults until they are changed in-place.
+fn server_limits() -> (i32, i32) {
+    // SAFETY: engine syscall registered (GAME_INIT ran before any frame).
+    unsafe {
+        (
+            crate::syscall::cvar_variable_integer_value(c"fraglimit").max(0),
+            crate::syscall::cvar_variable_integer_value(c"timelimit").max(0),
+        )
+    }
+}
+
+/// What a per-instance vote shows in the stock vote box. `map_restart` is left
+/// as the bare name because cgame localizes that prefix.
+fn vote_display(kind: u8, value: i32) -> String {
+    match kind {
+        VOTE_KIND_FRAGLIMIT => format!("fraglimit {value}"),
+        VOTE_KIND_TIMELIMIT => format!("timelimit {value}"),
+        _ => "map_restart".to_owned(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -764,9 +836,21 @@ pub fn reset_round(restart: bool) {
     // them (the lock is non-reentrant).
     let keep = restart && state::instances_enabled();
     let max = max_matches();
+    // A new round's defaults (D-032): main is re-created with the server's
+    // current limits; created matches carried across a `map_restart` keep
+    // their own.
+    let (default_frag, default_time) = server_limits();
     let mut kept = false;
     state::with_state(|s| {
         kept = reset_round_state(&mut s.tffa, keep, max);
+        s.tffa.matches[MAIN_MATCH as usize].frag_limit = default_frag;
+        s.tffa.matches[MAIN_MATCH as usize].time_limit = default_time;
+        s.tffa.local_restart = 0;
+        s.tffa.vote_shown = [VOTE_SHOWN_NONE; MAX_CLIENTS];
+        s.tffa.time_shown = [VOTE_SHOWN_NONE; MAX_CLIENTS];
+        s.tffa.time_resync = false;
+        s.tffa.inter_buttons = [0; MAX_CLIENTS];
+        s.tffa.inter_pm = [false; MAX_CLIENTS];
         // Re-latch the enable gate: an admin who set
         // `proxy_parallel_tffas_enable 0` before the restart must not see a
         // first-frame disable sweep for matches `reset_round_state` already
@@ -832,6 +916,13 @@ fn reset_round_state(t: &mut state::TffaState, keep: bool, max: usize) -> bool {
         // A new round starts from a fresh score: no match carries a pending
         // end-of-match delay across the restart.
         m.end_queued_at = 0;
+        // Nor its own clock or an in-progress vote (D-032).
+        m.started_at = 0;
+        m.vote = state::TffaVote::default();
+        // A new round has no per-match intermission (D-033).
+        m.intermission_at = 0;
+        m.inter_ready = [false; MAX_CLIENTS];
+        m.inter_ready_since = 0;
         // A promoted game's slot is inactive at runtime but its identity still
         // has clients (assigned to main); it must come back as its own match.
         let has_home_members = t.home.iter().any(|home| *home as usize == i);
@@ -1040,6 +1131,15 @@ pub fn on_client_connect(client_num: c_int, first_time: bool) {
         s.tffa.view_bases_from_gamestate[client_num as usize] = false;
         s.tffa.deferred_begin[client_num as usize] = false;
         s.tffa.pending_view_refresh[client_num as usize] = false;
+        s.tffa.vote_shown[client_num as usize] = VOTE_SHOWN_NONE;
+        s.tffa.time_shown[client_num as usize] = VOTE_SHOWN_NONE;
+        // A reused slot has not voted or readied in anything (D-032, D-033).
+        for m in s.tffa.matches.iter_mut() {
+            m.vote.voted[client_num as usize] = false;
+            m.inter_ready[client_num as usize] = false;
+        }
+        s.tffa.inter_buttons[client_num as usize] = 0;
+        s.tffa.inter_pm[client_num as usize] = false;
     });
 }
 
@@ -1063,6 +1163,15 @@ pub fn on_client_disconnect(client_num: c_int) {
         s.tffa.view_bases_from_gamestate[client_num as usize] = false;
         s.tffa.deferred_begin[client_num as usize] = false;
         s.tffa.pending_view_refresh[client_num as usize] = false;
+        s.tffa.vote_shown[client_num as usize] = VOTE_SHOWN_NONE;
+        s.tffa.time_shown[client_num as usize] = VOTE_SHOWN_NONE;
+        // A reused slot has not voted or readied in anything (D-032, D-033).
+        for m in s.tffa.matches.iter_mut() {
+            m.vote.voted[client_num as usize] = false;
+            m.inter_ready[client_num as usize] = false;
+        }
+        s.tffa.inter_buttons[client_num as usize] = 0;
+        s.tffa.inter_pm[client_num as usize] = false;
     });
     // The slot is free: other viewers' stale prefixed views of it will be
     // refreshed when the game clears `CS_PLAYERS + n` (empty base). Push an
@@ -1090,6 +1199,12 @@ pub fn on_client_disconnect(client_num: c_int) {
 pub fn on_client_begin(client_num: c_int) {
     if !state::instances_enabled() {
         return;
+    }
+    // The new gamestate carries the engine's own `CS_LEVEL_START_TIME` and
+    // `CS_SERVERINFO`, overwriting the per-viewer values (or they were sent
+    // before it): re-push them once the client is in the world (D-032).
+    if (0..MAX_CLIENTS as c_int).contains(&client_num) {
+        state::with_state(|s| s.tffa.time_shown[client_num as usize] = VOTE_SHOWN_NONE);
     }
     // The `map_restart` reconnect burst queues the game's own per-client
     // broadcasts for every retained client before anyone acknowledges them
@@ -1221,6 +1336,10 @@ pub fn on_frame_start() {
     // gated on `enabled()`: a disable queues its releases a moment before this
     // and `enabled()` is already false by then.
     drain_world_releases();
+    // Per-instance `map_restart` (D-032): the queued instances have just given
+    // their clones back, so a created one is rebuilt here and every member
+    // respawned before the frame runs.
+    apply_pending_restarts();
     if state::instances_enabled() {
         clamp_global_scores();
         // Defensive: a spawn recorded by a call that never reached its close
@@ -1271,6 +1390,17 @@ fn disable_parallel_tffa() {
     // carries to every client (they are all in main from here on).
     let (red, blue) = restore_main_global_scores();
     restore_pristine_views(red, blue);
+    // A match intermission in progress ends with the overlay: restore the
+    // clients' `pm_type` before the state is cleared (D-033).
+    let frozen: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS)
+            .filter(|cn| s.tffa.inter_pm[*cn])
+            .map(|cn| cn as c_int)
+            .collect()
+    });
+    for client_num in frozen {
+        restore_client_pm(client_num);
+    }
     state::with_state(|s| {
         // The stored bases and caches belong to the overlay that just ended: a
         // later re-enable falls back to the live server strings and starts with
@@ -1292,6 +1422,10 @@ fn disable_parallel_tffa() {
         for m in s.tffa.matches.iter_mut() {
             m.remembered = [REMEMBERED_NONE; MAX_CLIENTS];
             m.clear_password();
+            // No match intermission survives the overlay either (D-033).
+            m.intermission_at = 0;
+            m.inter_ready = [false; MAX_CLIENTS];
+            m.inter_ready_since = 0;
         }
         s.tffa.home = [MAIN_MATCH; MAX_CLIENTS];
         s.tffa.pass_ok = [MAIN_MATCH; MAX_CLIENTS];
@@ -1302,11 +1436,26 @@ fn disable_parallel_tffa() {
         // Main keeps playing: a pending end-of-match delay from before the
         // disable must not void its damage after a later re-enable.
         s.tffa.matches[MAIN_MATCH as usize].end_queued_at = 0;
+        // Nor does an old clock/vote survive the disable (D-032).
+        s.tffa.matches[MAIN_MATCH as usize].started_at = 0;
+        s.tffa.matches[MAIN_MATCH as usize].vote = state::TffaVote::default();
+        s.tffa.local_restart = 0;
+        s.tffa.vote_shown = [VOTE_SHOWN_NONE; MAX_CLIENTS];
+        s.tffa.time_shown = [VOTE_SHOWN_NONE; MAX_CLIENTS];
+        s.tffa.time_resync = false;
+        s.tffa.inter_buttons = [0; MAX_CLIENTS];
+        s.tffa.inter_pm = [false; MAX_CLIENTS];
         // Gameplay while the feature is off can spawn interactive entities no
         // tag covers, so a later re-enable must re-measure the map (the
         // measured tag set is what an instance clones).
         s.tffa.world_scanned = false;
     });
+    // The per-viewer vote boxes belonged to the overlay too (D-032): give every
+    // client the game's own stock vote state again.
+    sync_vote_views();
+    // The per-viewer timer/serverinfo overrides belong to the overlay as well
+    // (D-032): restore the engine's own values.
+    restore_global_time_views();
 }
 
 /// Close the `created` matches: announce each on the engine log, deactivate the
@@ -1584,6 +1733,7 @@ fn has_continuing_match(
 ) -> bool {
     matches.iter().enumerate().any(|(id, m)| {
         m.active
+            && !m.in_intermission()
             && m.red == m.blue
             && client_match
                 .iter()
@@ -1594,6 +1744,7 @@ fn has_continuing_match(
 
 /// Lowest-id active created match with connected members, for promoting into
 /// the main slot when main ends. Pure so the closure path is unit-testable.
+#[allow(dead_code)] // legacy return-to-spectator path, superseded by D-033
 fn promotion_candidate(
     matches: &[state::TffaMatch; TOTAL_MATCH_SLOTS],
     client_match: &[u8; MAX_CLIENTS],
@@ -1632,6 +1783,7 @@ fn promotion_candidate(
 /// and its members are assigned to main. The old main's members were already
 /// sent to spectator before this runs (`move_match_to_spectator`), so both
 /// groups end up in the surviving (main) game as players or spectators.
+#[allow(dead_code)] // legacy return-to-spectator path, superseded by D-033
 fn promote_into_main(
     matches: &mut [state::TffaMatch; TOTAL_MATCH_SLOTS],
     client_match: &mut [u8; MAX_CLIENTS],
@@ -1640,6 +1792,18 @@ fn promote_into_main(
     blue: i32,
     members: &[c_int],
 ) {
+    let (frag_limit, time_limit, started_at, vote, intermission_at, inter_ready, inter_ready_since) = {
+        let promoted = &matches[id as usize];
+        (
+            promoted.frag_limit,
+            promoted.time_limit,
+            promoted.started_at,
+            promoted.vote,
+            promoted.intermission_at,
+            promoted.inter_ready,
+            promoted.inter_ready_since,
+        )
+    };
     let main = &mut matches[MAIN_MATCH as usize];
     main.red = red;
     main.blue = blue;
@@ -1648,11 +1812,27 @@ fn promote_into_main(
     // pending end (the reason it is being replaced) must not void the new
     // game's damage.
     main.end_queued_at = 0;
+    // The surviving game keeps its own limits, clock and vote (D-032):
+    // promotion is not a new match.
+    main.frag_limit = frag_limit;
+    main.time_limit = time_limit;
+    main.started_at = started_at;
+    main.vote = vote;
+    main.intermission_at = intermission_at;
+    main.inter_ready = inter_ready;
+    main.inter_ready_since = inter_ready_since;
     let promoted = &mut matches[id as usize];
     promoted.red = 0;
     promoted.blue = 0;
     promoted.active = false;
     promoted.end_queued_at = 0;
+    promoted.frag_limit = 0;
+    promoted.time_limit = 0;
+    promoted.started_at = 0;
+    promoted.vote = state::TffaVote::default();
+    promoted.intermission_at = 0;
+    promoted.inter_ready = [false; MAX_CLIENTS];
+    promoted.inter_ready_since = 0;
     // The promoted game continues as main; the slot it came from is free and
     // remembers nobody.
     promoted.remembered = [REMEMBERED_NONE; MAX_CLIENTS];
@@ -1675,8 +1855,6 @@ fn create_allowed(timelimit_expired: bool) -> bool {
 /// played for, and the per-team name lists for the announcement. Shared by the
 /// per-match finish path and by [`finish_map_keeping_matches`].
 struct Finished {
-    /// The runtime slot the game was played in.
-    id: u8,
     /// The TFFA id the game belongs to: `id` for a created match, and
     /// `TffaState::main_origin` for the main slot (a game promoted into it
     /// keeps its own id, D-006.11).
@@ -1686,11 +1864,6 @@ struct Finished {
     /// `"fraglimit"` or `"timelimit"` (for the end-of-match line).
     reason: &'static str,
     members: Vec<c_int>,
-    /// Team each member played for when the match ended (`TEAM_RED` /
-    /// `TEAM_BLUE`), aligned with `members`; every other team is
-    /// `REMEMBERED_NONE` and is not remembered (a spectator was not in the
-    /// game, D-006.10).
-    teams: Vec<u8>,
     red_names: Vec<String>,
     blue_names: Vec<String>,
 }
@@ -1716,17 +1889,9 @@ fn collect_result(
         .collect();
     // Team split + names from the stored CS_PLAYERS bases (game `t` team +
     // `n` netname at last update).
-    let g_entities = state.located_game_data.g_entities;
-    let mut teams = Vec::with_capacity(members.len());
     let mut red_names = Vec::new();
     let mut blue_names = Vec::new();
     for cn in &members {
-        let team = session_team_at(g_entities, *cn);
-        teams.push(match team {
-            Some(TEAM_RED) => TEAM_RED as u8,
-            Some(TEAM_BLUE) => TEAM_BLUE as u8,
-            _ => REMEMBERED_NONE,
-        });
         let base = &state.tffa.cs_players_base[*cn as usize];
         let team = if base.is_empty() {
             None
@@ -1751,7 +1916,6 @@ fn collect_result(
         }
     }
     Finished {
-        id,
         identity: if id == MAIN_MATCH {
             state.tffa.main_origin
         } else {
@@ -1761,7 +1925,6 @@ fn collect_result(
         blue,
         reason,
         members,
-        teams,
         red_names,
         blue_names,
     }
@@ -1815,16 +1978,16 @@ fn any_match_waiting(matches: &[state::TffaMatch], now: i32) -> bool {
 /// viewer's own match and the `scores` rewrite shows its tallies, and the
 /// `map_restart` carry (D-006.8) keeps the instances with their members, so the
 /// next round starts in the same game instead of in main as a spectator.
-fn finish_map_keeping_matches(connected: &[bool; MAX_CLIENTS], fraglimit: i32) {
+fn finish_map_keeping_matches(connected: &[bool; MAX_CLIENTS]) {
     let results = state::with_state(|s| {
         (0..TOTAL_MATCH_SLOTS)
             .filter(|i| s.tffa.matches[*i].active)
             .map(|i| {
                 let m = &s.tffa.matches[i];
-                // A match that hit the fraglimit before the timelimit keeps
+                // A match that hit its fraglimit before the timelimit keeps
                 // that reason; a tied slot nobody played in ends with the map.
                 let reason =
-                    match_finish_reason(m.red, m.blue, fraglimit, true).unwrap_or("timelimit");
+                    match_finish_reason(m.red, m.blue, m.frag_limit, true).unwrap_or("timelimit");
                 collect_result(s, i as u8, m.red, m.blue, reason, connected)
             })
             .collect::<Vec<Finished>>()
@@ -1884,6 +2047,13 @@ pub fn on_run_frame_post() {
     if !enabled() {
         return;
     }
+    // Per-instance votes and their per-viewer box (D-032): run before the
+    // intermission/settle early returns so a passed vote is applied and the
+    // box is cleared when the map winds down.
+    on_admin_frame(level_time());
+    // Per-match intermissions (D-033): keep active ones frozen/boarded and
+    // resolve ready/exit; restore clients whose match left theirs.
+    on_intermission_frame(level_time());
     // Finish the `GAME_CLIENT_BEGIN` work the `map_restart` burst deferred, and
     // any `cs` correction it dropped, now that the clients have acknowledged
     // it (D-006.12). Before the intermission/settle early returns below, which
@@ -1898,11 +2068,34 @@ pub fn on_run_frame_post() {
             .filter(|v| s.clients[*v as usize].is_connected)
             .collect()
     });
+    // A global serverinfo/spawn broadcast overwrote the per-viewer timer and
+    // limits; re-push every viewer's own match values.
+    if state::with_state(|s| core::mem::take(&mut s.tffa.time_resync)) {
+        push_all_client_times();
+    }
     for v in viewers {
         let eff = effective_match(v);
         let known = state::with_state(|s| s.tffa.viewer_match_cache[v as usize]);
         if eff != known {
             refresh_cs_players_for_viewer(v);
+        }
+        // Per-viewer timer + limits (D-032): a join, a follow change or a match
+        // switch points the stock client at that match's `level.time` base and
+        // its `timelimit`/`fraglimit`.
+        let shown = state::with_state(|s| s.tffa.time_shown[v as usize]);
+        if shown != eff && push_client_time(v, eff) {
+            state::with_state(|s| s.tffa.time_shown[v as usize] = eff);
+            // A viewer who just joined/followed a match in intermission needs
+            // the final board; a limit change during it does not (D-033).
+            let in_intermission = state::with_state(|s| {
+                s.tffa
+                    .matches
+                    .get(eff as usize)
+                    .is_some_and(|m| m.in_intermission())
+            });
+            if in_intermission {
+                send_board_to(v);
+            }
         }
     }
     // The refresh loop above can queue new `cs` corrections after the flush at
@@ -1944,10 +2137,50 @@ pub fn on_run_frame_post() {
     // nothing left to host: close it (main is implicit and never closes).
     // Runs before the limit early-return so it also holds with no limits.
     close_empty_created_matches();
-    // SAFETY: engine syscall registered.
-    let fraglimit = unsafe { crate::syscall::cvar_variable_integer_value(c"fraglimit") };
+    // Authoritative game-side census (includes bots and connecting clients).
+    let (connected, playing) = client_census();
+    let now = level_time();
+    // A match's clock starts the first frame it has a playing client, not when
+    // it is created: a match opened ahead of time, or main on a map that never
+    // restarts, must not start while it has never been played. The clock runs
+    // whether or not a time limit is set: it is also the elapsed time every
+    // viewer's stock HUD shows for that match (D-032).
+    let mut clock_started = 0u32;
+    state::with_state(|s| {
+        let table = s.tffa.client_match;
+        let matches = &mut s.tffa.matches;
+        for (id, m) in matches.iter_mut().enumerate() {
+            if !m.active {
+                continue;
+            }
+            let populated = table
+                .iter()
+                .zip(playing.iter())
+                .any(|(cm, p)| *p && *cm as usize == id);
+            let before = m.started_at;
+            m.started_at = start_clock(m.started_at, populated, now);
+            if before == 0 && m.started_at != 0 {
+                clock_started |= 1u32 << id;
+            }
+        }
+    });
+    // The timer base changed: push it to the players and watchers whose stock
+    // client is still counting from the old value.
+    for slot in 0..TOTAL_MATCH_SLOTS {
+        if clock_started & (1u32 << slot) != 0 {
+            push_time_to_instance(slot as u8);
+        }
+    }
+    // Per-match limits (D-032): each match's own fraglimit/time limit, with the
+    // server `timelimit` still acting as the global map ceiling.
     let limit_expired = timelimit_expired();
-    if fraglimit <= 0 && !limit_expired {
+    let any_limits = state::with_state(|s| {
+        s.tffa
+            .matches
+            .iter()
+            .any(|m| m.active && (m.frag_limit > 0 || m.time_limit > 0))
+    });
+    if !any_limits && !limit_expired {
         // No limit is in force. An admin who raised/disabled the limit inside
         // an end-of-match window keeps the match playing: cancel the pending
         // end so its damage is not void forever (the limit early-return would
@@ -1959,24 +2192,28 @@ pub fn on_run_frame_post() {
         });
         return;
     }
-    // Authoritative game-side census (includes bots and connecting clients).
-    let (connected, playing) = client_census();
     // First pass: decide which matches that hit a limit this frame are *newly*
     // ending (queue the pristine one-second end window) and which have been
     // ending long enough to be applied now. A match inside the window keeps
     // playing; its damage is void (`tffa::match_ending` in the `G_Damage`
     // gate), so the final kill is not immediately followed by a spectator
     // teleport — exactly like pristine `LogExit` → `BeginIntermission`.
-    let now = level_time();
     let mut newly_ending: Vec<(u8, &'static str, i32, i32)> = Vec::new();
     let mut due: Vec<u8> = Vec::new();
     state::with_state(|s| {
         let main_origin = s.tffa.main_origin;
         for (i, m) in s.tffa.matches.iter_mut().enumerate() {
-            if !m.active {
+            // A match serving its own intermission is not playing: its result
+            // is already decided and the ready/restart pass owns it (D-033).
+            if !m.active || m.in_intermission() {
                 continue;
             }
-            let reason = match_finish_reason(m.red, m.blue, fraglimit, limit_expired);
+            // The match's own clock ends it like the global timelimit ends an
+            // untied match; a tied match keeps playing (per-match sudden
+            // death), for both paths.
+            let own_expired = clock_expired(m.started_at, now, m.time_limit);
+            let reason =
+                match_finish_reason(m.red, m.blue, m.frag_limit, limit_expired || own_expired);
             let was_ending = m.ending();
             let due_now = queued_finish(m, reason, now).is_some();
             if !was_ending && m.ending() {
@@ -1994,7 +2231,7 @@ pub fn on_run_frame_post() {
     });
     for (id, reason, red, blue) in &newly_ending {
         eprintln!(
-            "----- proxy-rs: TFFA {id} reached {reason} ({red}-{blue}) — damage void for {END_DELAY_MS} ms before the match ends"
+            "----- proxy-rs: TFFA {id} reached {reason} ({red}-{blue}) — damage void for {END_DELAY_MS} ms before the intermission"
         );
     }
     // Timelimit reached with no tied match left to play: every game is decided,
@@ -2014,213 +2251,29 @@ pub fn on_run_frame_post() {
             if any_match_waiting(&matches, now) {
                 return;
             }
-            finish_map_keeping_matches(&connected, fraglimit);
+            finish_map_keeping_matches(&connected);
             return;
         }
     }
-    let mut finished: Vec<Finished> = Vec::new();
-    state::with_state(|s| {
-        for id in &due {
+    // Each match that reached its limit enters its own intermission: it stays
+    // active with its final tallies, its players and watchers are frozen on the
+    // stock intermission board and ready up, and a local restart follows
+    // (D-033). Other matches are untouched.
+    for id in &due {
+        let reason = state::with_state(|s| {
             let m = &s.tffa.matches[*id as usize];
-            let Some(reason) = match_finish_reason(m.red, m.blue, fraglimit, limit_expired) else {
-                continue;
-            };
-            finished.push(collect_result(s, *id, m.red, m.blue, reason, &connected));
-        }
-        for f in &finished {
-            // Main keeps its final tallies for the intermission scoreboard
-            // when it ends solo (see below); subs reset as usual.
-            if f.id != MAIN_MATCH {
-                // Remember who played this match and for which team: a
-                // `map_restart` re-creates the instance and puts them back on
-                // those teams (D-006.10). The roster is stored under the game's
-                // identity (the slot id for a created match) and the client is
-                // remembered by one id only.
-                let roster = roster_from_members(&f.members, &f.teams, &s.tffa.home, f.identity);
-                for (j, other) in s.tffa.matches.iter_mut().enumerate() {
-                    if j != f.identity as usize {
-                        for (cn, team) in roster.iter().enumerate() {
-                            if *team != REMEMBERED_NONE {
-                                other.remembered[cn] = REMEMBERED_NONE;
-                            }
-                        }
-                    }
-                }
-                let m = &mut s.tffa.matches[f.identity as usize];
-                m.red = 0;
-                m.blue = 0;
-                m.active = false;
-                m.end_queued_at = 0;
-                m.remembered = roster;
-                // The instance is over: queue its world for release at the next
-                // frame start (members are being moved out below).
-                s.tffa.world_release |= 1u32 << f.id;
-            }
-        }
-    });
-    // A finished instance's team lock goes with it (members are moved to
-    // spectator below and the slot may be reused by a new match).
-    for f in &finished {
-        if f.id != MAIN_MATCH {
-            crate::teamlock::clear_match(f.id);
-        }
-        eprintln!(
-            "----- proxy-rs: TFFA {} ended ({}) {}-{}",
-            f.identity, f.reason, f.red, f.blue
-        );
-    }
-    if finished.is_empty() {
-        // No match ended this frame: after the timelimit the map lives only
-        // while a tied match still has players, and not while a match that
-        // reached its limit is still serving its end-of-match delay.
-        if limit_expired {
-            let (matches, table) = state::with_state(|s| (s.tffa.matches, s.tffa.client_match));
-            if !has_continuing_match(&matches, &table, &playing) && !any_match_ending(&matches) {
-                crate::hooks::game::run_begin_intermission();
-            }
-        }
-        return;
-    }
-    // Sub-matches first: announce to all, stats to members + spectators,
-    // then back to main as spectators (the move resets scores/stats, so the
-    // tables must print first).
-    for f in finished.iter().filter(|f| f.id != MAIN_MATCH) {
-        if f.members.is_empty() {
-            continue;
-        }
-        let red_list = if f.red_names.is_empty() {
-            "-".to_owned()
-        } else {
-            f.red_names.join(", ")
-        };
-        let blue_list = if f.blue_names.is_empty() {
-            "-".to_owned()
-        } else {
-            f.blue_names.join(", ")
-        };
-        announce_to_all(&format!(
-            "print \"TFFA {} ended ({}): RED {} - BLUE {}. RED: {} | BLUE: {}. Players returned to main as spectator; they return here on the next map restart.\n\"",
-            f.id, f.reason, f.red, f.blue, red_list, blue_list
-        ));
-        crate::hooks::game::print_tffa_match_stats(&f.members);
-        move_match_to_spectator(f.id);
-    }
-    if let Some(main) = finished.iter().find(|f| f.id == MAIN_MATCH) {
-        if main.members.is_empty() {
-            // Nobody home (connect churn window): drop the stale lead silently
-            // so it cannot re-fire every frame; the next real frag starts
-            // clean. At the timelimit the check below then ends a map that has
-            // no players left.
-            state::with_state(|s| {
-                s.tffa.matches[MAIN_MATCH as usize].red = 0;
-                s.tffa.matches[MAIN_MATCH as usize].blue = 0;
-                s.tffa.matches[MAIN_MATCH as usize].end_queued_at = 0;
-            });
-        } else {
-            // Lowest-id still-played TFFA becomes the new main.
-            let max = max_matches();
-            let candidate = state::with_state(|s| {
-                promotion_candidate(&s.tffa.matches, &s.tffa.client_match, &connected, max)
-            });
-            if let Some((id, red, blue, members)) = candidate {
-                // Main ends like any other instance first: final scores, team
-                // lists, stats tables, members back to spectator. Only then does
-                // the candidate migrate into the emptied main slot.
-                let red_list = if main.red_names.is_empty() {
-                    "-".to_owned()
-                } else {
-                    main.red_names.join(", ")
-                };
-                let blue_list = if main.blue_names.is_empty() {
-                    "-".to_owned()
-                } else {
-                    main.blue_names.join(", ")
-                };
-                announce_to_all(&format!(
-                    "print \"{} ended ({}): RED {} - BLUE {}. RED: {} | BLUE: {}. Players returned to main as spectator; they return here on the next map restart.\n\"",
-                    match_label(main.identity),
-                    main.reason,
-                    main.red,
-                    main.blue,
-                    red_list,
-                    blue_list
-                ));
-                crate::hooks::game::print_tffa_match_stats(&main.members);
-                // The players this game sent to spectator are remembered under
-                // **its own id** (D-006.11), not under the main slot: the group
-                // comes back to the same TFFA id at the next `map_restart`, even
-                // though the surviving game takes the main slot over below.
-                let home = state::with_state(|s| s.tffa.home);
-                let roster = roster_from_members(&main.members, &main.teams, &home, main.identity);
-                move_match_to_spectator(MAIN_MATCH);
-                state::with_state(|s| {
-                    store_return_roster(&mut s.tffa.matches, main.identity, &roster);
-                    promote_into_main(
-                        &mut s.tffa.matches,
-                        &mut s.tffa.client_match,
-                        id,
-                        red,
-                        blue,
-                        &members,
-                    );
-                    // The surviving game keeps its id while it runs in the main
-                    // slot: a restart puts it back in its own slot, and until
-                    // then that slot must not be handed to a new match.
-                    s.tffa.main_origin = id;
-                    // The promoted instance's own world does not become main's:
-                    // its players see the pristine map entity set from here on, and
-                    // its clone set is given back at the next frame start.
-                    s.tffa.world_release |= 1u32 << id;
-                });
-                // The promoted instance is the surviving game from here on, so
-                // its team-lock caps follow it into main.
-                crate::teamlock::promote_match(id);
-                for cn in &members {
-                    broadcast_cs_players_slot(*cn);
-                    refresh_cs_players_for_viewer(*cn);
-                }
-                on_set_cs_scores();
-                announce_to_all(&format!(
-                    "print \"TFFA {id} becomes the new main (RED {red} - BLUE {blue}).\n\""
-                ));
-                // At the timelimit the promoted match may itself be untied or
-                // player-less; the check below then ends the map. A tied one
-                // keeps it running.
-            } else {
-                // Solo main finish (no other active TFFA): end the map normally so
-                // the final scoreboard shows. Members stay in their teams with final
-                // tallies intact (no reset, no spectator move, no per-instance
-                // stats — pristine intermission prints the standard tables for all).
-                let red_list = if main.red_names.is_empty() {
-                    "-".to_owned()
-                } else {
-                    main.red_names.join(", ")
-                };
-                let blue_list = if main.blue_names.is_empty() {
-                    "-".to_owned()
-                } else {
-                    main.blue_names.join(", ")
-                };
-                announce_to_all(&format!(
-                    "print \"{} ended ({}): RED {} - BLUE {}. RED: {} | BLUE: {}. Final scoreboard incoming.\n\"",
-                    match_label(main.identity),
-                    main.reason,
-                    main.red,
-                    main.blue,
-                    red_list,
-                    blue_list
-                ));
-                crate::hooks::game::run_begin_intermission();
-                return;
-            }
+            let expired = limit_expired || clock_expired(m.started_at, now, m.time_limit);
+            match_finish_reason(m.red, m.blue, m.frag_limit, expired)
+        });
+        if let Some(reason) = reason {
+            enter_match_intermission(*id, reason, &connected);
         }
     }
 
-    // After the timelimit the map lives only while at least one active match
-    // is tied and still has playing members. `playing` is re-read because the
-    // handling above moved finished matches to spectator and may have
-    // promoted a tied contender into main. When nothing continues, every game
-    // is over: run the normal intermission (final scoreboard + map restart).
+    // After the global timelimit the map lives only while at least one active
+    // match is tied and still has playing members. A per-match intermission is
+    // not playing and does not keep the map alive. When nothing continues,
+    // every game is over: run the normal (global) intermission.
     if limit_expired {
         let (matches, table) = state::with_state(|s| (s.tffa.matches, s.tffa.client_match));
         if !has_continuing_match(&matches, &table, &playing_clients())
@@ -2368,6 +2421,7 @@ pub(crate) fn evacuate_to_spectator() {
 /// Force every member of a match to spectator through the pristine `SetTeam`
 /// body. Members return to the main slot so they can see it and join
 /// elsewhere.
+#[allow(dead_code)] // legacy return-to-spectator path, superseded by D-033
 fn move_match_to_spectator(match_id: u8) {
     let g_entities = state::with_state(|s| s.located_game_data.g_entities);
     if g_entities == 0 {
@@ -2425,6 +2479,7 @@ fn move_match_to_spectator(match_id: u8) {
 /// spectators are still `client_match = 0`, i.e. runtime members of that game,
 /// but they belong to (and return to) another id. Pure so the capture is
 /// unit-tested.
+#[allow(dead_code)] // legacy return-to-spectator path, superseded by D-033
 fn roster_from_members(
     members: &[c_int],
     teams: &[u8],
@@ -2450,6 +2505,7 @@ fn roster_from_members(
 /// even when the game was promoted into the main slot, which stores it in the
 /// original created slot instead of `0`. Entries are merged: a `REMEMBERED_NONE`
 /// (a spectator) never erases a team the same client was remembered with.
+#[allow(dead_code)] // legacy return-to-spectator path, superseded by D-033
 fn store_return_roster(
     matches: &mut [state::TffaMatch; TOTAL_MATCH_SLOTS],
     identity: u8,
@@ -2616,6 +2672,12 @@ pub unsafe fn filter_box_list(list: *mut c_int, count: c_int, scope: u8) -> c_in
 pub fn handle_client_command(client_num: c_int) -> bool {
     if !state::proxy_enabled() || state::instance_mode() == state::InstanceMode::Duel {
         return false;
+    }
+    // Per-instance `callvote`/`vote` (D-032) before the `tffa_*` names; the
+    // handler only claims its own three vote types and the yes/no of a vote it
+    // owns.
+    if handle_admin_client_command(client_num) {
+        return true;
     }
     let mut cmd = [0u8; MAX_TOKEN_CHARS];
     // SAFETY: engine syscall registered; buffer writable.
@@ -3226,14 +3288,32 @@ fn render_match_list(
             .map(state::TffaMatch::has_password)
             .unwrap_or(false);
         let lock = if protected { " ^3[password]^7" } else { "" };
+        let limits = format!(
+            ", fl {}, tl {}",
+            if m.frag_limit > 0 {
+                m.frag_limit.to_string()
+            } else {
+                "-".to_owned()
+            },
+            if m.time_limit > 0 {
+                format!("{}m", m.time_limit)
+            } else {
+                "-".to_owned()
+            }
+        );
+        let intermission = if m.in_intermission() {
+            " ^3[intermission]^7"
+        } else {
+            ""
+        };
         if id == MAIN_MATCH {
             out.push_str(&format!(
-                "\n0 (main): {size} players, {}-{}^7{lock}",
+                "\n0 (main): {size} players, {}-{}^7{lock}{limits}{intermission}",
                 m.red, m.blue
             ));
         } else {
             out.push_str(&format!(
-                "\n{id}: {size} players, {}-{}^7{lock}",
+                "\n{id}: {size} players, {}-{}^7{lock}{limits}{intermission}",
                 m.red, m.blue
             ));
         }
@@ -3323,6 +3403,8 @@ fn cmd_create(client_num: c_int) {
     // is non-reentrant — calling it inside the closure below deadlocks the
     // engine thread (the `tffa_list`/`tffa_create` server crash).
     let max = max_matches();
+    // A new match inherits the server's limits at creation (D-032).
+    let (default_frag, default_time) = server_limits();
     let id = state::with_state(|s| {
         select_create_slot(
             &s.tffa.matches,
@@ -3372,6 +3454,12 @@ fn cmd_create(client_num: c_int) {
         m.active = true;
         m.red = 0;
         m.blue = 0;
+        // The new match's own limits (D-032), seeded from the server; its
+        // clock starts with the first playing client.
+        m.frag_limit = default_frag;
+        m.time_limit = default_time;
+        m.started_at = 0;
+        m.vote = state::TffaVote::default();
         // A new match in this slot starts with no memory of the match that
         // finished here before.
         m.remembered = [REMEMBERED_NONE; MAX_CLIENTS];
@@ -3424,18 +3512,31 @@ fn cmd_create(client_num: c_int) {
     broadcast_cs_players_slot(client_num);
     refresh_cs_players_for_viewer(client_num);
     let side = if team == TEAM_BLUE { "BLUE" } else { "RED" };
+    let limits = format!(
+        "fraglimit {}, timelimit {}",
+        if default_frag > 0 {
+            default_frag.to_string()
+        } else {
+            "none".to_owned()
+        },
+        if default_time > 0 {
+            format!("{} min", default_time)
+        } else {
+            "none".to_owned()
+        }
+    );
     if password.is_empty() {
         tell(
             client_num,
             &format!(
-                "print \"Created match {id} and joined {side} team. Invite others with tffa_join {id}.\n\""
+                "print \"Created match {id} ({limits}) and joined {side} team. Invite others with tffa_join {id}.\n\""
             ),
         );
     } else {
         tell(
             client_num,
             &format!(
-                "print \"Created password-protected match {id} and joined {side} team. Players join with tffa_join {id} <password>; anyone may spectate with tffa_join {id}.\n\""
+                "print \"Created password-protected match {id} ({limits}) and joined {side} team. Players join with tffa_join {id} <password>; anyone may spectate with tffa_join {id}.\n\""
             ),
         );
     }
@@ -3732,6 +3833,13 @@ fn close_instance_state(
     m.blue = 0;
     m.active = false;
     m.end_queued_at = 0;
+    m.started_at = 0;
+    m.frag_limit = 0;
+    m.time_limit = 0;
+    m.vote = state::TffaVote::default();
+    m.intermission_at = 0;
+    m.inter_ready = [false; MAX_CLIENTS];
+    m.inter_ready_since = 0;
     // A closed instance remembers nobody: the slot is free for a new match.
     m.remembered = [REMEMBERED_NONE; MAX_CLIENTS];
     // Its protection dies with it (a new match in the slot sets its own).
@@ -3760,10 +3868,17 @@ fn close_instance(id: u8) {
             id,
         )
     });
+    clear_vote_display(id);
     if moved.is_empty() {
         return;
     }
     for cn in moved {
+        // A client that was frozen in this match's intermission (D-033) must
+        // not stay frozen in main.
+        if state::with_state(|s| s.tffa.inter_pm[cn as usize]) {
+            restore_client_pm(cn);
+            push_client_time(cn, effective_match(cn));
+        }
         reset_slot_stats(cn);
         broadcast_cs_players_slot(cn);
         refresh_cs_players_for_viewer(cn);
@@ -3816,6 +3931,1245 @@ fn cmd_list(client_num: c_int) {
     tell(client_num, &format!("print \"{out}\""));
 }
 
+// ---------------------------------------------------------------------------
+// Per-instance limits: rcon, votes and local restarts (D-032)
+// ---------------------------------------------------------------------------
+
+/// A `callvote` the proxy owns per instance (D-032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstanceVoteKind {
+    FragLimit,
+    TimeLimit,
+    Restart,
+}
+
+impl InstanceVoteKind {
+    fn parse(name: &[u8]) -> Option<Self> {
+        if name.eq_ignore_ascii_case(b"fraglimit") {
+            Some(Self::FragLimit)
+        } else if name.eq_ignore_ascii_case(b"timelimit") {
+            Some(Self::TimeLimit)
+        } else if name.eq_ignore_ascii_case(b"map_restart") {
+            Some(Self::Restart)
+        } else {
+            None
+        }
+    }
+
+    fn kind(self) -> u8 {
+        match self {
+            Self::FragLimit => VOTE_KIND_FRAGLIMIT,
+            Self::TimeLimit => VOTE_KIND_TIMELIMIT,
+            Self::Restart => VOTE_KIND_RESTART,
+        }
+    }
+}
+
+/// One parsed `rcon` payload the proxy applies to an instance instead of the
+/// global cvar/map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RconAction {
+    FragLimit,
+    TimeLimit,
+    Restart,
+}
+
+fn parse_rcon(name: &[u8]) -> Option<RconAction> {
+    if name.eq_ignore_ascii_case(b"fraglimit") {
+        Some(RconAction::FragLimit)
+    } else if name.eq_ignore_ascii_case(b"timelimit") {
+        Some(RconAction::TimeLimit)
+    } else if name.eq_ignore_ascii_case(b"map_restart") {
+        Some(RconAction::Restart)
+    } else {
+        None
+    }
+}
+
+/// Parse a non-negative limit (`0..=9999`) from a command argument. `Ok(None)`
+/// = no argument at all, `Err` = malformed/out of range.
+fn parse_limit_arg(raw: Option<&[u8]>) -> Result<Option<i32>, ()> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let text = core::str::from_utf8(raw).map_err(|_| ())?;
+    let value: i32 = text.trim().parse().map_err(|_| ())?;
+    if (0..=9999).contains(&value) {
+        Ok(Some(value))
+    } else {
+        Err(())
+    }
+}
+
+/// Connected clients whose **effective** match is `slot` (players and the
+/// spectators watching it).
+fn instance_viewers(slot: u8) -> Vec<c_int> {
+    let connected: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS as c_int)
+            .filter(|v| s.clients[*v as usize].is_connected)
+            .collect()
+    });
+    connected
+        .into_iter()
+        .filter(|v| effective_match(*v) == slot)
+        .collect()
+}
+
+/// Send one `print` line to the viewers of one instance.
+fn instance_print(slot: u8, text: &str) {
+    let message = format!("print \"{text}\n\"");
+    for viewer in instance_viewers(slot) {
+        tell(viewer, &message);
+    }
+}
+
+/// The game's own (global) vote strings, read from `level_locals_t`, so a
+/// viewer without an instance vote still sees the stock vote box.
+fn stock_vote() -> (i32, String, i32, i32) {
+    let level = crate::original::level_address();
+    if level == 0 {
+        return (0, String::new(), 0, 0);
+    }
+    // SAFETY: level is the game's level_locals_t; the int fields and the
+    // NUL-terminated MAX_STRING_CHARS display string are at pinned offsets.
+    unsafe {
+        let ptr = (level + OFFSET_LEVEL_VOTE_DISPLAY_STRING) as *const u8;
+        let len = (0..MAX_STRING_CHARS)
+            .position(|i| *ptr.add(i) == 0)
+            .unwrap_or(0);
+        let text = String::from_utf8_lossy(core::slice::from_raw_parts(ptr, len)).into_owned();
+        (
+            read_i32(level + OFFSET_LEVEL_VOTE_TIME),
+            text,
+            read_i32(level + OFFSET_LEVEL_VOTE_YES),
+            read_i32(level + OFFSET_LEVEL_VOTE_NO),
+        )
+    }
+}
+
+/// Give one viewer the vote box of `slot`: that match's per-instance vote when
+/// it has one, otherwise the game's own (possibly empty) global vote. Returns
+/// false when any `cs` was refused (the viewer's reliable window is full), so
+/// the caller can retry on a later frame instead of recording a box it does not
+/// hold.
+fn push_vote_box(viewer: c_int, slot: u8) -> bool {
+    let vote = state::with_state(|s| {
+        s.tffa
+            .matches
+            .get(slot as usize)
+            .map(|m| m.vote)
+            .unwrap_or_default()
+    });
+    if vote.active {
+        let mut ok = send_cs_to_client(viewer, CS_VOTE_TIME, &vote.start.to_string());
+        ok &= send_cs_to_client(viewer, CS_VOTE_STRING, &vote_display(vote.kind, vote.value));
+        ok &= send_cs_to_client(viewer, CS_VOTE_YES, &vote.yes.to_string());
+        ok &= send_cs_to_client(viewer, CS_VOTE_NO, &vote.no.to_string());
+        ok
+    } else {
+        let (time, display, yes, no) = stock_vote();
+        let time = if time > 0 {
+            time.to_string()
+        } else {
+            String::new()
+        };
+        let mut ok = send_cs_to_client(viewer, CS_VOTE_TIME, &time);
+        ok &= send_cs_to_client(viewer, CS_VOTE_STRING, &display);
+        ok &= send_cs_to_client(viewer, CS_VOTE_YES, &yes.to_string());
+        ok &= send_cs_to_client(viewer, CS_VOTE_NO, &no.to_string());
+        ok
+    }
+}
+
+/// Push the box to every viewer of `slot` and remember it.
+fn push_vote_to_instance(slot: u8) {
+    for viewer in instance_viewers(slot) {
+        if push_vote_box(viewer, slot) {
+            state::with_state(|s| s.tffa.vote_shown[viewer as usize] = slot);
+        } else {
+            // A refused `cs` leaves the viewer without the box; `NONE` makes
+            // `sync_vote_views` retry on a later frame.
+            state::with_state(|s| s.tffa.vote_shown[viewer as usize] = VOTE_SHOWN_NONE);
+        }
+    }
+}
+
+/// Forget that the viewers of `slot` hold its box, so the next
+/// [`sync_vote_views`] re-sends them the stock state.
+fn clear_vote_display(slot: u8) {
+    state::with_state(|s| {
+        for viewed in s.tffa.vote_shown.iter_mut() {
+            if *viewed == slot {
+                *viewed = VOTE_SHOWN_NONE;
+            }
+        }
+    });
+}
+
+/// Re-send the right box to a viewer whose effective match changed (join,
+/// follow, match close). Called every frame; a stable viewer costs two state
+/// reads and no command.
+fn sync_vote_views() {
+    // Do not add per-viewer commands to a `map_restart` reliable burst
+    // (D-006.12); the views are re-synced once it is acknowledged.
+    if state::with_state(|s| s.tffa.restart_burst) {
+        return;
+    }
+    let viewers: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS as c_int)
+            .filter(|v| s.clients[*v as usize].is_connected)
+            .collect()
+    });
+    for viewer in viewers {
+        let effective = effective_match(viewer);
+        let shown = state::with_state(|s| s.tffa.vote_shown[viewer as usize]);
+        if shown != effective && push_vote_box(viewer, effective) {
+            state::with_state(|s| s.tffa.vote_shown[viewer as usize] = effective);
+        }
+    }
+}
+
+/// The engine just broadcast the game's own `CS_VOTE_*` (a stock vote started,
+/// changed or ended). Any viewer holding an instance vote was overwritten with
+/// it: re-send the instance box.
+pub fn on_stock_vote_update() {
+    if !enabled() {
+        return;
+    }
+    let viewers: Vec<(c_int, u8)> = state::with_state(|s| {
+        (0..MAX_CLIENTS as c_int)
+            .filter(|v| s.clients[*v as usize].is_connected)
+            .filter_map(|v| {
+                let shown = s.tffa.vote_shown[v as usize];
+                (shown != VOTE_SHOWN_NONE
+                    && s.tffa
+                        .matches
+                        .get(shown as usize)
+                        .is_some_and(|m| m.vote.active))
+                .then_some((v, shown))
+            })
+            .collect()
+    });
+    for (viewer, slot) in viewers {
+        if !push_vote_box(viewer, slot) {
+            // The stock broadcast won the client's box and our re-send was
+            // refused: forget the view so `sync_vote_views` retries it.
+            state::with_state(|s| s.tffa.vote_shown[viewer as usize] = VOTE_SHOWN_NONE);
+        }
+    }
+}
+
+/// The engine broadcast a global `CS_SERVERINFO`/`CS_LEVEL_START_TIME` (a
+/// serverinfo cvar changed, or a map spawn). That overwrote the per-viewer
+/// values: re-push them on the next frame, where the traps are not re-entered.
+pub fn on_stock_time_update() {
+    if enabled() {
+        state::with_state(|s| s.tffa.time_resync = true);
+    }
+}
+
+/// The `level.time` a viewer's stock timer starts from: the match's own clock
+/// start when it has one, otherwise "now" (the timer reads 0 and the real start
+/// is pushed the frame play begins).
+fn client_time_base(started_at: i32, now: i32) -> i32 {
+    if started_at != 0 {
+        started_at
+    } else {
+        now.max(1)
+    }
+}
+
+/// The server's `CS_SERVERINFO` with one match's `timelimit`/`fraglimit`
+/// substituted. The stock cgame reads both (and nothing else that changes
+/// per match) from this string in `CG_ParseServerinfo` (`cg_servercmds.c`).
+fn match_serverinfo(info: &[u8], time_limit: i32, frag_limit: i32) -> Vec<u8> {
+    let info = info_set_bytes(info, b"timelimit", time_limit.to_string().as_bytes());
+    info_set_bytes(&info, b"fraglimit", frag_limit.to_string().as_bytes())
+}
+
+/// Give one viewer its match's timer and limits through the stock
+/// `CS_LEVEL_START_TIME` and `CS_SERVERINFO` configstrings: the client then
+/// shows that match's elapsed time, its 5-min/1-min warnings and its fraglimit
+/// warning with no client change (D-032). Returns false when a `cs` was refused
+/// (reliable pressure), so the caller retries later.
+fn push_client_time(viewer: c_int, slot: u8) -> bool {
+    let (started_at, time_limit, frag_limit, intermission) = state::with_state(|s| {
+        s.tffa
+            .matches
+            .get(slot as usize)
+            .map(|m| {
+                (
+                    m.started_at,
+                    m.time_limit,
+                    m.frag_limit,
+                    // The engine's own global intermission also turns the flag
+                    // on for everyone (a map-wide end); do not override it.
+                    m.in_intermission() || s.tffa.intermission,
+                )
+            })
+            .unwrap_or((0, 0, 0, false))
+    });
+    let start = client_time_base(started_at, level_time());
+    let mut ok = send_cs_to_client(viewer, CS_LEVEL_START_TIME, &start.to_string());
+    ok &= send_cs_to_client(
+        viewer,
+        CS_INTERMISSION,
+        if intermission { "1" } else { "0" },
+    );
+    if let Some(info) = get_live_cs(CS_SERVERINFO) {
+        let info = match_serverinfo(&info, time_limit, frag_limit);
+        // A long serverinfo is framed in `bcs0/1/2` chunks like the engine does.
+        ok &= send_cs_to_client_bytes(viewer, CS_SERVERINFO, &info);
+    }
+    ok
+}
+
+/// Send one viewer the game's own final scoreboard (`DeathmatchScoreboardMessage`);
+/// the `G_SEND_SERVER_COMMAND` trap rewrites the `scores` text for the viewer's
+/// match (D-006.5, D-033).
+fn send_board_to(viewer: c_int) {
+    let Some(send) = crate::original::deathmatch_scoreboard_message() else {
+        return;
+    };
+    let g_entities = state::with_state(|s| s.located_game_data.g_entities);
+    if g_entities == 0 || !(0..MAX_CLIENTS as c_int).contains(&viewer) {
+        return;
+    }
+    let ent = g_entities + viewer as usize * SIZEOF_GENTITY;
+    // SAFETY: viewer < MAX_CLIENTS, so ent is inside the g_entities array; the
+    // exported `DeathmatchScoreboardMessage` sends a `scores` command to it.
+    unsafe { send(ent) };
+}
+
+/// Send the final board to every player and watcher of a match.
+fn send_match_board(slot: u8) {
+    for viewer in instance_viewers(slot) {
+        send_board_to(viewer);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-match intermission (D-033)
+// ---------------------------------------------------------------------------
+
+/// Stock `CheckIntermissionExit`: never leave in less than five seconds.
+const INTERMISSION_MIN_MS: i32 = 5_000;
+/// Stock `CheckIntermissionExit`: ten seconds after the first ready press.
+const INTERMISSION_TIMEOUT_MS: i32 = 10_000;
+
+/// The live `gclient_t*` of a client slot (0 when absent).
+fn client_of_slot(client_num: c_int) -> usize {
+    let g_entities = state::with_state(|s| s.located_game_data.g_entities);
+    if g_entities == 0 || !(0..MAX_CLIENTS as c_int).contains(&client_num) {
+        return 0;
+    }
+    let ent = g_entities + client_num as usize * SIZEOF_GENTITY;
+    // SAFETY: ent is inside the g_entities array.
+    unsafe { read_usize(ent + OFFSET_GENTITY_CLIENT) }
+}
+
+/// The stock `STAT_CLIENTS_READY` bit mask of a match's ready clients (the
+/// scoreboard draws the READY marker from it).
+fn intermission_ready_mask(slot: u8) -> i32 {
+    state::with_state(|s| {
+        let m = &s.tffa.matches[slot as usize];
+        let mut mask = 0;
+        for (cn, ready) in m.inter_ready.iter().enumerate().take(16) {
+            if *ready {
+                mask |= 1 << cn;
+            }
+        }
+        mask
+    })
+}
+
+/// Freeze every player and watcher of a match in intermission: the stock
+/// `PM_INTERMISSION` makes cgame draw the board and stops movement; the ready
+/// mask feeds the scoreboard's READY markers. Also refreshes the remembered
+/// usercmd buttons so a key held when the match ended is not a ready press.
+fn apply_intermission_state(slot: u8) {
+    let mask = intermission_ready_mask(slot);
+    for viewer in instance_viewers(slot) {
+        let client = client_of_slot(viewer);
+        if client == 0 {
+            continue;
+        }
+        // SAFETY: client is a live gclient_t; pers.cmd/ps are its fields.
+        let buttons = unsafe {
+            read_i32(client + OFFSET_GCLIENT_PERS + OFFSET_PERS_CMD + OFFSET_USERCMD_BUTTONS)
+        };
+        state::with_state(|s| {
+            s.tffa.inter_buttons[viewer as usize] = buttons;
+            s.tffa.inter_pm[viewer as usize] = true;
+        });
+        // SAFETY: as above; the playerState_t is at the start of gclient_t.
+        unsafe {
+            write_i32(
+                client + OFFSET_GCLIENT_PS + OFFSET_PS_PM_TYPE,
+                PM_INTERMISSION,
+            );
+            write_i32(
+                client + OFFSET_GCLIENT_PS + OFFSET_PS_STATS + STAT_CLIENTS_READY * 4,
+                mask,
+            );
+        }
+    }
+}
+
+/// Undo the proxy's `PM_INTERMISSION` for one client: a player returns to
+/// `PM_NORMAL` (the restart respawns them), a spectator to `PM_SPECTATOR`.
+fn restore_client_pm(client_num: c_int) {
+    let client = client_of_slot(client_num);
+    if client == 0 {
+        state::with_state(|s| s.tffa.inter_pm[client_num as usize] = false);
+        return;
+    }
+    let spectator = session_team_of(client_num) == Some(TEAM_SPECTATOR);
+    let pm_type = if spectator { PM_SPECTATOR } else { PM_NORMAL };
+    // SAFETY: client is a live gclient_t; ps is at its start.
+    unsafe {
+        write_i32(client + OFFSET_GCLIENT_PS + OFFSET_PS_PM_TYPE, pm_type);
+        write_i32(
+            client + OFFSET_GCLIENT_PS + OFFSET_PS_STATS + STAT_CLIENTS_READY * 4,
+            0,
+        );
+    }
+    state::with_state(|s| {
+        s.tffa.inter_pm[client_num as usize] = false;
+        s.tffa.inter_buttons[client_num as usize] = 0;
+    });
+}
+
+/// A match hit its limit: keep it active and its final tallies, freeze its
+/// players and watchers on the stock intermission board, and let them ready
+/// for the local restart (D-033).
+fn enter_match_intermission(slot: u8, reason: &'static str, connected: &[bool; MAX_CLIENTS]) {
+    let now = level_time();
+    let result = state::with_state(|s| {
+        let m = &s.tffa.matches[slot as usize];
+        let result = collect_result(s, slot, m.red, m.blue, reason, connected);
+        let m = &mut s.tffa.matches[slot as usize];
+        m.end_queued_at = 0;
+        m.intermission_at = now.max(1);
+        m.inter_ready = [false; MAX_CLIENTS];
+        m.inter_ready_since = 0;
+        m.vote = state::TffaVote::default();
+        result
+    });
+    let label = runtime_label(slot);
+    let reds = if result.red_names.is_empty() {
+        "-".to_owned()
+    } else {
+        result.red_names.join(", ")
+    };
+    let blues = if result.blue_names.is_empty() {
+        "-".to_owned()
+    } else {
+        result.blue_names.join(", ")
+    };
+    instance_print(
+        slot,
+        &format!(
+            "^3{label} ended ({reason}): RED {} - BLUE {}.^7 RED: {reds} | BLUE: {blues}. Press ^3attack^7 (or use) to ready; the match restarts when everyone is ready.",
+            result.red, result.blue
+        ),
+    );
+    crate::hooks::game::print_tffa_match_stats_in(&result.members, Some(slot));
+    // A vote box from before the end does not survive the board.
+    clear_vote_display(slot);
+    // Timer, limits, CS_INTERMISSION and the final board for every viewer.
+    push_time_to_instance(slot);
+    apply_intermission_state(slot);
+    send_match_board(slot);
+    eprintln!(
+        "----- proxy-rs: TFFA {} entered intermission ({reason}) {}-{}",
+        result.identity, result.red, result.blue
+    );
+}
+
+/// Stock `ClientIntermissionThink`: a **new** attack/use press counts as ready.
+fn intermission_ready_press(old: i32, buttons: i32) -> bool {
+    (buttons & (BUTTON_ATTACK | BUTTON_USE_HOLDABLE)) & (old ^ buttons) != 0
+}
+
+/// Stock `CheckIntermissionExit`, narrowed to one match: five-second minimum,
+/// exit when everyone is ready or ten seconds after the first ready press.
+/// `humans == 0` (a bot-only match) exits at the minimum.
+fn intermission_should_exit(
+    start: i32,
+    ready_since: i32,
+    ready: i32,
+    not_ready: i32,
+    humans: i32,
+    now: i32,
+) -> bool {
+    if start == 0 || now.wrapping_sub(start) < INTERMISSION_MIN_MS {
+        return false;
+    }
+    if humans == 0 {
+        return true;
+    }
+    if ready == 0 {
+        return false;
+    }
+    if not_ready == 0 {
+        return true;
+    }
+    ready_since != 0 && now.wrapping_sub(ready_since) >= INTERMISSION_TIMEOUT_MS
+}
+
+/// Stock `CheckIntermissionExit` over the match's own viewers: five-second
+/// minimum, exit when everyone is ready, or ten seconds after the first ready.
+/// Bots never count; a match with no human viewer exits after the minimum.
+fn evaluate_intermission_exit(slot: u8, now: i32) {
+    let (start, since) = state::with_state(|s| {
+        let m = &s.tffa.matches[slot as usize];
+        (m.intermission_at, m.inter_ready_since)
+    });
+    if start == 0 || now.wrapping_sub(start) < INTERMISSION_MIN_MS {
+        return;
+    }
+    let mut ready = 0;
+    let mut not_ready = 0;
+    let mut humans = 0;
+    for viewer in instance_viewers(slot) {
+        let (bot, is_ready) = state::with_state(|s| {
+            (
+                s.clients[viewer as usize].is_bot,
+                s.tffa.matches[slot as usize].inter_ready[viewer as usize],
+            )
+        });
+        if bot {
+            continue;
+        }
+        humans += 1;
+        if is_ready {
+            ready += 1;
+        } else {
+            not_ready += 1;
+        }
+    }
+    if humans == 0 {
+        exit_match_intermission(slot);
+        return;
+    }
+    if ready == 0 {
+        // Stock: nobody wants to go, so the exit timer is cleared and starts
+        // again if someone readies later.
+        if since != 0 {
+            state::with_state(|s| s.tffa.matches[slot as usize].inter_ready_since = 0);
+        }
+        return;
+    }
+    let since = if since == 0 {
+        let started = now.max(1);
+        state::with_state(|s| s.tffa.matches[slot as usize].inter_ready_since = started);
+        started
+    } else {
+        since
+    };
+    if intermission_should_exit(start, since, ready, not_ready, humans, now) {
+        exit_match_intermission(slot);
+    }
+}
+
+/// End one match's intermission: restore the stock rendering/camera and queue
+/// its local restart (only this instance, D-033).
+fn exit_match_intermission(slot: u8) {
+    state::with_state(|s| {
+        let m = &mut s.tffa.matches[slot as usize];
+        m.intermission_at = 0;
+        m.inter_ready = [false; MAX_CLIENTS];
+        m.inter_ready_since = 0;
+    });
+    for viewer in instance_viewers(slot) {
+        restore_client_pm(viewer);
+    }
+    // CS_INTERMISSION 0 (and the current timer) before the restart re-points it.
+    push_time_to_instance(slot);
+    eprintln!("----- proxy-rs: TFFA {slot} intermission over — restarting only this match");
+    request_restart(slot);
+}
+
+/// Per-frame pass, after the game frame: keep active intermissions frozen and
+/// resolve ready/exit; restore clients whose match left the intermission.
+pub fn on_intermission_frame(now: i32) {
+    if !enabled() {
+        return;
+    }
+    let slots: Vec<u8> = state::with_state(|s| {
+        s.tffa
+            .matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.in_intermission())
+            .map(|(i, _)| i as u8)
+            .collect()
+    });
+    for slot in slots {
+        apply_intermission_state(slot);
+        evaluate_intermission_exit(slot, now);
+    }
+    let marked: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS)
+            .filter(|cn| s.tffa.inter_pm[*cn])
+            .map(|cn| cn as c_int)
+            .collect()
+    });
+    for client_num in marked {
+        let slot = effective_match(client_num);
+        let still = state::with_state(|s| {
+            s.tffa
+                .matches
+                .get(slot as usize)
+                .is_some_and(|m| m.in_intermission())
+        });
+        if !still {
+            restore_client_pm(client_num);
+            push_client_time(client_num, slot);
+        }
+    }
+}
+
+/// `ClientThink_real` detour body: a player or watcher of a match in its
+/// intermission is frozen (the pristine think is skipped) and its attack/use
+/// press marks it ready, mirroring the stock `ClientIntermissionThink`.
+pub unsafe fn intermission_think(client_num: c_int, client: usize) -> bool {
+    if !enabled() || !(0..MAX_CLIENTS as c_int).contains(&client_num) {
+        return false;
+    }
+    let slot = effective_match(client_num);
+    let intermission = state::with_state(|s| {
+        s.tffa
+            .matches
+            .get(slot as usize)
+            .is_some_and(|m| m.in_intermission())
+    });
+    if !intermission {
+        state::with_state(|s| s.tffa.inter_buttons[client_num as usize] = 0);
+        return false;
+    }
+    if client != 0 {
+        // SAFETY: client is the live gclient_t of this think; pers.cmd is its
+        // last usercmd, copied by `ClientThink` before this detour.
+        let buttons = unsafe {
+            read_i32(client + OFFSET_GCLIENT_PERS + OFFSET_PERS_CMD + OFFSET_USERCMD_BUTTONS)
+        };
+        state::with_state(|s| {
+            let old = s.tffa.inter_buttons[client_num as usize];
+            s.tffa.inter_buttons[client_num as usize] = buttons;
+            // Stock `ClientIntermissionThink`: a new attack/use press.
+            if intermission_ready_press(old, buttons) {
+                if let Some(m) = s.tffa.matches.get_mut(slot as usize) {
+                    m.inter_ready[client_num as usize] = true;
+                }
+            }
+        });
+    }
+    true
+}
+
+/// Push the timer/limits of `slot` to its players and watchers.
+fn push_time_to_instance(slot: u8) {
+    for viewer in instance_viewers(slot) {
+        if push_client_time(viewer, slot) {
+            state::with_state(|s| s.tffa.time_shown[viewer as usize] = slot);
+        } else {
+            // Refused `cs`: retry through the per-frame sync.
+            state::with_state(|s| s.tffa.time_shown[viewer as usize] = VOTE_SHOWN_NONE);
+        }
+    }
+}
+
+/// Re-push every viewer's match timer/limits (a global serverinfo/spawn
+/// broadcast overwrote them).
+fn push_all_client_times() {
+    let connected: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS as c_int)
+            .filter(|v| s.clients[*v as usize].is_connected)
+            .collect()
+    });
+    for viewer in connected {
+        let slot = effective_match(viewer);
+        if push_client_time(viewer, slot) {
+            state::with_state(|s| s.tffa.time_shown[viewer as usize] = slot);
+        } else {
+            state::with_state(|s| s.tffa.time_shown[viewer as usize] = VOTE_SHOWN_NONE);
+        }
+    }
+}
+
+/// Restore the engine's own `CS_LEVEL_START_TIME`/`CS_SERVERINFO` to every
+/// client (feature disabled). Bypasses the reliable-pressure deferral, which
+/// would never run once the instance core is off.
+fn restore_global_time_views() {
+    let start = get_live_cs(CS_LEVEL_START_TIME);
+    let info = get_live_cs(CS_SERVERINFO);
+    let viewers: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS as c_int)
+            .filter(|v| s.clients[*v as usize].is_connected)
+            .collect()
+    });
+    for viewer in viewers {
+        if let Some(start) = &start {
+            let _ = send_cs_now_bytes(viewer, CS_LEVEL_START_TIME, start);
+        }
+        if let Some(info) = &info {
+            let _ = send_cs_now_bytes(viewer, CS_SERVERINFO, info);
+        }
+    }
+    state::with_state(|s| s.tffa.time_shown = [VOTE_SHOWN_NONE; MAX_CLIENTS]);
+}
+
+/// One undecided instance vote's state (D-032), mirroring the stock rule: pass
+/// once more than half the match's playing clients voted yes, fail once half or
+/// more voted no, fail at the 30 s window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoteOutcome {
+    Waiting,
+    Pass,
+    Fail,
+}
+
+fn vote_outcome(yes: i32, no: i32, voters: i32, elapsed_ms: i32) -> VoteOutcome {
+    if elapsed_ms >= VOTE_TIME_MS {
+        return VoteOutcome::Fail;
+    }
+    if voters > 0 && yes > voters / 2 {
+        return VoteOutcome::Pass;
+    }
+    if voters > 0 && no >= voters / 2 {
+        return VoteOutcome::Fail;
+    }
+    VoteOutcome::Waiting
+}
+
+/// Per-frame per-instance vote resolution (D-032): 30 s window, a majority of
+/// the match's playing clients, the stock 3 s execution delay. Runs after the
+/// game frame so a vote cast this frame counts.
+pub fn on_admin_frame(now: i32) {
+    if state::with_state(|s| s.tffa.intermission) {
+        // The map is ending: no vote survives it.
+        let slots: Vec<u8> = state::with_state(|s| {
+            s.tffa
+                .matches
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.vote.active)
+                .map(|(i, _)| i as u8)
+                .collect()
+        });
+        for slot in slots {
+            abort_vote(slot);
+        }
+        sync_vote_views();
+        return;
+    }
+    let (_, playing) = client_census();
+    #[derive(Clone, Copy)]
+    enum Decision {
+        Pass,
+        Fail,
+        Execute,
+        Cancel,
+    }
+    let mut decisions: Vec<(u8, Decision)> = Vec::new();
+    state::with_state(|s| {
+        let table = s.tffa.client_match;
+        for (slot, m) in s.tffa.matches.iter_mut().enumerate() {
+            if !m.vote.active {
+                continue;
+            }
+            if !m.active {
+                decisions.push((slot as u8, Decision::Cancel));
+                continue;
+            }
+            // The pristine `numVotingClients`: connected non-bots on a playing
+            // team (spectators and bots do not vote).
+            let voters = (0..MAX_CLIENTS)
+                .filter(|cn| playing[*cn] && table[*cn] as usize == slot && !s.clients[*cn].is_bot)
+                .count() as i32;
+            if m.vote.execute_at != 0 {
+                if now >= m.vote.execute_at {
+                    decisions.push((slot as u8, Decision::Execute));
+                }
+                continue;
+            }
+            match vote_outcome(
+                m.vote.yes,
+                m.vote.no,
+                voters,
+                now.wrapping_sub(m.vote.start),
+            ) {
+                VoteOutcome::Waiting => {}
+                VoteOutcome::Fail => decisions.push((slot as u8, Decision::Fail)),
+                VoteOutcome::Pass => {
+                    // Stock: execute 3 s after the majority is reached.
+                    m.vote.execute_at = now.max(1).saturating_add(VOTE_EXECUTE_MS);
+                    decisions.push((slot as u8, Decision::Pass));
+                }
+            }
+        }
+    });
+    for (slot, decision) in decisions {
+        match decision {
+            Decision::Pass => instance_print(slot, "^3Vote passed.^7 Applying in 3 seconds."),
+            Decision::Fail => {
+                abort_vote(slot);
+                instance_print(slot, "^3Vote failed.^7");
+            }
+            Decision::Cancel => abort_vote(slot),
+            Decision::Execute => apply_vote(slot),
+        }
+    }
+    sync_vote_views();
+}
+
+/// Drop one match's vote.
+fn abort_vote(slot: u8) {
+    state::with_state(|s| {
+        if let Some(m) = s.tffa.matches.get_mut(slot as usize) {
+            m.vote = state::TffaVote::default();
+        }
+    });
+    clear_vote_display(slot);
+}
+
+/// Apply the effect of a passed vote and close it.
+fn apply_vote(slot: u8) {
+    let (kind, value, active) = state::with_state(|s| {
+        s.tffa
+            .matches
+            .get(slot as usize)
+            .map(|m| (m.vote.kind, m.vote.value, m.active))
+            .unwrap_or((VOTE_KIND_NONE, 0, false))
+    });
+    if !active {
+        abort_vote(slot);
+        return;
+    }
+    match kind {
+        VOTE_KIND_FRAGLIMIT => {
+            state::with_state(|s| {
+                s.tffa.matches[slot as usize].frag_limit = value;
+            });
+            push_time_to_instance(slot);
+        }
+        VOTE_KIND_TIMELIMIT => {
+            // "Keeps the original start": the new limit applies to elapsed
+            // time, exactly as an rcon change does (started_at untouched).
+            state::with_state(|s| {
+                s.tffa.matches[slot as usize].time_limit = value;
+            });
+            push_time_to_instance(slot);
+        }
+        VOTE_KIND_RESTART => request_restart(slot),
+        _ => {}
+    }
+    abort_vote(slot);
+    instance_print(
+        slot,
+        &format!("^3Vote passed: {}.^7", vote_display(kind, value)),
+    );
+}
+
+/// Start one match's vote from a client command. Always answers the caller (the
+/// command is claimed even when refused, so the stock global vote cannot start).
+fn start_instance_vote(client_num: c_int, kind: InstanceVoteKind, value: i32) {
+    // SAFETY: engine syscall registered; the cvar is the game's own.
+    let allow = unsafe { crate::syscall::cvar_variable_integer_value(c"g_allowVote") } != 0;
+    if !allow {
+        tell(client_num, "print \"Voting is disabled on this server.\n\"");
+        return;
+    }
+    let slot = effective_match(client_num);
+    let (active, intermission) = state::with_state(|s| {
+        let m = &s.tffa.matches[slot as usize];
+        (m.active, m.in_intermission())
+    });
+    if !active {
+        tell(client_num, "print \"That match no longer exists.\n\"");
+        return;
+    }
+    if intermission {
+        tell(
+            client_num,
+            "print \"This match is in its intermission and will restart shortly.\n\"",
+        );
+        return;
+    }
+    if session_team_of(client_num) == Some(TEAM_SPECTATOR) {
+        tell(client_num, "print \"Spectators cannot call votes.\n\"");
+        return;
+    }
+    let now = level_time();
+    let started = state::with_state(|s| {
+        let m = &mut s.tffa.matches[slot as usize];
+        if m.vote.active {
+            return false;
+        }
+        m.vote = state::TffaVote {
+            active: true,
+            kind: kind.kind(),
+            value,
+            start: now.max(1),
+            yes: 1,
+            no: 0,
+            execute_at: 0,
+            voted: [false; MAX_CLIENTS],
+        };
+        m.vote.voted[client_num as usize] = true;
+        true
+    });
+    if !started {
+        tell(
+            client_num,
+            "print \"A vote is already in progress in this match.\n\"",
+        );
+        return;
+    }
+    let mut raw = [0u8; crate::sdk::MAX_NETNAME];
+    crate::hooks::game::client_clean_netname(client_num, &mut raw);
+    let name = String::from_utf8_lossy(&raw[..crate::utils::c_strlen(&raw)])
+        .chars()
+        .map(|ch| {
+            if ch == '"' || ch.is_control() {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .take(24)
+        .collect::<String>();
+    push_vote_to_instance(slot);
+    instance_print(
+        slot,
+        &format!(
+            "{name}^7 called a vote: ^3{}.",
+            vote_display(kind.kind(), value)
+        ),
+    );
+}
+
+/// `callvote fraglimit|timelimit|map_restart` and `vote yes|no` (D-032). Returns
+/// true when the proxy owns the command (do not forward it to the game).
+fn handle_admin_client_command(client_num: c_int) -> bool {
+    if !enabled() || !(0..MAX_CLIENTS as c_int).contains(&client_num) {
+        return false;
+    }
+    let mut name = [0u8; MAX_TOKEN_CHARS];
+    let n = cmd_arg(0, &mut name);
+    let name = &name[..n];
+    if name.eq_ignore_ascii_case(b"vote") {
+        return handle_instance_vote_command(client_num);
+    }
+    if !name.eq_ignore_ascii_case(b"callvote") {
+        return false;
+    }
+    let mut arg = [0u8; MAX_TOKEN_CHARS];
+    let an = cmd_arg(1, &mut arg);
+    let Some(kind) = InstanceVoteKind::parse(&arg[..an]) else {
+        return false;
+    };
+    match kind {
+        InstanceVoteKind::Restart => start_instance_vote(client_num, kind, 0),
+        InstanceVoteKind::FragLimit | InstanceVoteKind::TimeLimit => {
+            let value = {
+                let mut buf = [0u8; 64];
+                let len = cmd_arg(2, &mut buf);
+                let raw = (len != 0).then_some(&buf[..len]);
+                match parse_limit_arg(raw) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        tell(
+                            client_num,
+                            &format!(
+                                "print \"Usage: callvote {} <0-9999>.\n\"",
+                                if kind == InstanceVoteKind::FragLimit {
+                                    "fraglimit"
+                                } else {
+                                    "timelimit"
+                                }
+                            ),
+                        );
+                        return true;
+                    }
+                    Err(()) => {
+                        tell(
+                            client_num,
+                            "print \"Invalid value (use 0-9999; 0 = no limit).\n\"",
+                        );
+                        return true;
+                    }
+                }
+            };
+            start_instance_vote(client_num, kind, value);
+        }
+    }
+    true
+}
+
+/// `vote <yes|no>` against the caller's own match vote. Returns false (leave it
+/// to the game) when that match has no instance vote: a stock global vote is
+/// still the stock one.
+fn handle_instance_vote_command(client_num: c_int) -> bool {
+    let slot = effective_match(client_num);
+    let active = state::with_state(|s| {
+        s.tffa
+            .matches
+            .get(slot as usize)
+            .is_some_and(|m| m.active && m.vote.active)
+    });
+    if !active {
+        return false;
+    }
+    if session_team_of(client_num) == Some(TEAM_SPECTATOR) {
+        tell(client_num, "print \"Spectators cannot vote.\n\"");
+        return true;
+    }
+    let mut arg = [0u8; MAX_TOKEN_CHARS];
+    let n = cmd_arg(1, &mut arg);
+    let yes = matches!(arg[..n].first().copied(), Some(b'y' | b'Y' | b'1'));
+    let fresh = state::with_state(|s| {
+        let m = &mut s.tffa.matches[slot as usize];
+        if m.vote.voted[client_num as usize] {
+            return false;
+        }
+        m.vote.voted[client_num as usize] = true;
+        if yes {
+            m.vote.yes += 1;
+        } else {
+            m.vote.no += 1;
+        }
+        true
+    });
+    if !fresh {
+        tell(client_num, "print \"You have already voted.\n\"");
+        return true;
+    }
+    tell(client_num, "print \"Vote cast.\n\"");
+    push_vote_to_instance(slot);
+    true
+}
+
+/// `rcon timelimit|fraglimit|map_restart` from a connected admin (D-032). The
+/// command is applied to the match the admin is in or watching, and the global
+/// cvar/map is left alone. `name`/`value` are the rcon payload's
+/// `Cmd_Argv(2)`/`Cmd_Argv(3)`; returns true when consumed.
+pub fn handle_admin_rcon(client_num: c_int, name: &[u8], value: Option<&[u8]>) -> bool {
+    if !enabled() || !(0..MAX_CLIENTS as c_int).contains(&client_num) {
+        return false;
+    }
+    // The address match is only an attribution hint: a stale netchan address in
+    // a free slot must not carry an admin's command into main.
+    if !state::with_state(|s| s.clients[client_num as usize].is_connected) {
+        return false;
+    }
+    let Some(action) = parse_rcon(name) else {
+        return false;
+    };
+    let slot = effective_match(client_num);
+    eprintln!(
+        "----- proxy-rs: rcon {:?} -> TFFA {} (sender slot {client_num})",
+        action, slot
+    );
+    let active = state::with_state(|s| s.tffa.matches.get(slot as usize).is_some_and(|m| m.active));
+    if !active {
+        tell(client_num, "print \"That match no longer exists.\n\"");
+        return true;
+    }
+    match action {
+        RconAction::Restart => {
+            request_restart(slot);
+            tell(
+                client_num,
+                &format!("print \"{} map_restart requested.\n\"", runtime_label(slot)),
+            );
+        }
+        RconAction::FragLimit | RconAction::TimeLimit => {
+            let is_frag = action == RconAction::FragLimit;
+            let current = state::with_state(|s| {
+                let m = &s.tffa.matches[slot as usize];
+                if is_frag { m.frag_limit } else { m.time_limit }
+            });
+            let value = match parse_limit_arg(value) {
+                Ok(Some(value)) => value,
+                Ok(None) => {
+                    tell(
+                        client_num,
+                        &format!(
+                            "print \"{}: {} {}.\n\"",
+                            runtime_label(slot),
+                            if is_frag { "fraglimit" } else { "timelimit" },
+                            if current > 0 {
+                                current.to_string()
+                            } else {
+                                "unlimited".to_owned()
+                            }
+                        ),
+                    );
+                    return true;
+                }
+                Err(()) => {
+                    tell(
+                        client_num,
+                        "print \"Invalid value (use 0-9999; 0 = no limit).\n\"",
+                    );
+                    return true;
+                }
+            };
+            state::with_state(|s| {
+                let m = &mut s.tffa.matches[slot as usize];
+                if is_frag {
+                    m.frag_limit = value;
+                } else {
+                    // "Keeps the original start": apply the new limit to the
+                    // time already played in this match.
+                    m.time_limit = value;
+                }
+            });
+            // The stock client must see the new limits at once (its warnings
+            // come from `cgs.fraglimit`/`cgs.timelimit`).
+            push_time_to_instance(slot);
+            instance_print(
+                slot,
+                &format!(
+                    "{}: {} set to {}.",
+                    runtime_label(slot),
+                    if is_frag { "fraglimit" } else { "timelimit" },
+                    if value > 0 {
+                        value.to_string()
+                    } else {
+                        "unlimited".to_owned()
+                    }
+                ),
+            );
+        }
+    }
+    true
+}
+
+/// Label of the game currently in a runtime slot (a promoted game keeps its
+/// own id while it runs in the main slot, D-006.11).
+fn runtime_label(slot: u8) -> String {
+    let origin = state::with_state(|s| s.tffa.main_origin);
+    match_label(slot_identity(origin, slot))
+}
+
+/// Queue a per-instance `map_restart` (D-032): applied at the next frame start,
+/// where a created instance can give its clones back and rebuild them between
+/// game frames.
+fn request_restart(slot: u8) {
+    let active = state::with_state(|s| s.tffa.matches.get(slot as usize).is_some_and(|m| m.active));
+    if !active {
+        return;
+    }
+    state::with_state(|s| {
+        s.tffa.local_restart |= 1u32 << slot;
+        if slot != MAIN_MATCH {
+            s.tffa.world_release |= 1u32 << slot;
+        }
+        if let Some(m) = s.tffa.matches.get_mut(slot as usize) {
+            // A restart cancels a pending end: the match starts over instead of
+            // finishing in the one-second window before the restart applies.
+            m.end_queued_at = 0;
+            m.vote = state::TffaVote::default();
+            // A restart also ends a match intermission (D-033); the per-frame
+            // pass restores the clients' `pm_type`.
+            m.intermission_at = 0;
+            m.inter_ready = [false; MAX_CLIENTS];
+            m.inter_ready_since = 0;
+        }
+    });
+    clear_vote_display(slot);
+    instance_print(slot, &format!("^3{} restarting.^7", runtime_label(slot)));
+}
+
+/// Apply the queued per-instance restarts at the next frame start.
+fn apply_pending_restarts() {
+    let pending = state::with_state(|s| core::mem::take(&mut s.tffa.local_restart));
+    if pending == 0 || !enabled() {
+        return;
+    }
+    // The map is ending: a local restart has nothing to restart.
+    if state::with_state(|s| s.tffa.intermission) {
+        return;
+    }
+    for slot in 0..TOTAL_MATCH_SLOTS {
+        if pending & (1u32 << slot) == 0 {
+            continue;
+        }
+        let active = state::with_state(|s| s.tffa.matches[slot].active);
+        if !active {
+            continue;
+        }
+        // Main is the real map: it has no clone set to rebuild (the full map
+        // world stays), so it gets the score/player half of the restart only.
+        if slot != MAIN_MATCH as usize {
+            if let Err(reason) = realize_instance(slot as u8) {
+                eprintln!(
+                    "----- proxy-rs: TFFA {slot} world could not be rebuilt on restart: {reason}"
+                );
+            }
+        }
+        restart_match(slot as u8);
+    }
+}
+
+/// Reset one match in place: tallies, clock and vote zero; every member
+/// respawned on their team (the pristine `SetTeam` spectator round-trip) and
+/// their per-match stats cleared.
+fn restart_match(slot: u8) {
+    let members: Vec<c_int> = state::with_state(|s| {
+        (0..MAX_CLIENTS)
+            .filter(|cn| s.clients[*cn].is_connected && s.tffa.client_match[*cn] == slot)
+            .map(|cn| cn as c_int)
+            .collect()
+    });
+    // `session_team_of` takes the state lock, so collect the teams outside it.
+    let playing: Vec<(c_int, i32)> = members
+        .iter()
+        .filter_map(|cn| {
+            let team = session_team_of(*cn)?;
+            (team == TEAM_RED || team == TEAM_BLUE).then_some((*cn, team))
+        })
+        .collect();
+    state::with_state(|s| {
+        let m = &mut s.tffa.matches[slot as usize];
+        m.red = 0;
+        m.blue = 0;
+        m.end_queued_at = 0;
+        m.started_at = 0;
+        m.vote = state::TffaVote::default();
+        m.intermission_at = 0;
+        m.inter_ready = [false; MAX_CLIENTS];
+        m.inter_ready_since = 0;
+        for cn in &members {
+            s.tffa.player_score[*cn as usize] = 0;
+        }
+    });
+    // Spectator then back: the game's own respawn path, in the player's own
+    // instance (spawn point selection stays scoped by the `ClientSpawn` hook).
+    for (cn, team) in &playing {
+        set_client_team(*cn, c"spectator");
+        set_client_team(*cn, team_name(*team));
+    }
+    for cn in &members {
+        reset_slot_stats(*cn);
+    }
+    clear_vote_display(slot);
+    state::with_state(|s| {
+        for sent in s.tffa.cs_scores_sent.iter_mut() {
+            *sent = (i32::MIN, i32::MIN);
+        }
+    });
+    on_set_cs_scores();
+    // The restart zeroed the clock: point the stock timer at "now" again.
+    push_time_to_instance(slot);
+    eprintln!("----- proxy-rs: TFFA {slot} restarted (local)");
+    instance_print(slot, &format!("^3{} restarted.^7", runtime_label(slot)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3866,6 +5220,13 @@ mod tests {
         assert!(!damage_void_in(&matches, Some(1), Some(1)));
         matches[1].active = true;
         matches[1].end_queued_at = 0;
+        assert!(!damage_void_in(&matches, Some(1), Some(1)));
+        // A match serving its own intermission is not playing either (D-033).
+        matches[1].intermission_at = 5_000;
+        assert!(damage_void_in(&matches, Some(1), Some(1)));
+        assert!(damage_void_in(&matches, Some(1), None));
+        assert!(!damage_void_in(&matches, Some(MAIN_MATCH), None));
+        matches[1].active = false;
         assert!(!damage_void_in(&matches, Some(1), Some(1)));
     }
 
@@ -4038,6 +5399,173 @@ mod tests {
         assert!(fraglimit_hit(3, 10, 10));
         assert!(!fraglimit_hit(9, 9, 10));
         assert!(!fraglimit_hit(10, 10, 0));
+    }
+
+    /// D-032: a match's own clock only starts with play (never on creation)
+    /// and is measured against `level.time` in milliseconds.
+    #[test]
+    fn a_match_clock_starts_with_play_and_expires_after_its_minutes() {
+        // Never played: no started clock, so no expiry however old the map is.
+        assert_eq!(start_clock(0, false, 900_000), 0);
+        assert!(!clock_expired(0, 900_000, 15));
+        // First playing frame starts it, clamped away from 0.
+        assert_eq!(start_clock(0, true, 0), 1);
+        assert_eq!(start_clock(0, true, 900_000), 900_000);
+        // Once started it never restarts (an empty match that stays active,
+        // e.g. main between games, keeps its clock).
+        assert_eq!(start_clock(900_000, false, 1_800_000), 900_000);
+        // No per-match clock: never expires.
+        assert!(!clock_expired(900_000, 9_000_000, 0));
+        // One minute, exactly and one ms short.
+        assert!(clock_expired(100_000, 160_000, 1));
+        assert!(!clock_expired(100_000, 159_999, 1));
+        // A rewound clock must not panic or read as expired (wrapping_sub).
+        assert!(!clock_expired(900_000, 10, 15));
+    }
+
+    /// D-032: `rcon` claims exactly the three per-instance commands; `map` and
+    /// the other console commands keep their global path.
+    #[test]
+    fn rcon_claims_only_the_instance_commands() {
+        assert_eq!(parse_rcon(b"fraglimit"), Some(RconAction::FragLimit));
+        assert_eq!(parse_rcon(b"FRAGLIMIT"), Some(RconAction::FragLimit));
+        assert_eq!(parse_rcon(b"timelimit"), Some(RconAction::TimeLimit));
+        assert_eq!(parse_rcon(b"map_restart"), Some(RconAction::Restart));
+        assert_eq!(parse_rcon(b"map"), None);
+        assert_eq!(parse_rcon(b"nextmap"), None);
+        assert_eq!(parse_rcon(b""), None);
+    }
+
+    /// D-032: a limit argument is a plain non-negative integer; 0 means "no
+    /// limit", anything outside `0..=9999` is refused rather than clamped.
+    #[test]
+    fn limit_arguments_are_optional_and_bounded() {
+        assert_eq!(parse_limit_arg(None), Ok(None));
+        assert_eq!(parse_limit_arg(Some(b"15")), Ok(Some(15)));
+        assert_eq!(parse_limit_arg(Some(b" 0 ")), Ok(Some(0)));
+        assert_eq!(parse_limit_arg(Some(b"-1")), Err(()));
+        assert_eq!(parse_limit_arg(Some(b"10000")), Err(()));
+        assert_eq!(parse_limit_arg(Some(b"abc")), Err(()));
+        assert_eq!(parse_limit_arg(Some(b"")), Err(()));
+    }
+
+    /// D-032: the per-instance vote uses the stock majority rule over only the
+    /// match's playing clients, and the 30 s window.
+    #[test]
+    fn vote_outcomes_mirror_the_stock_majority() {
+        // 2 players: both must agree (yes > 2/2, no >= 2/2).
+        assert_eq!(vote_outcome(1, 0, 2, 0), VoteOutcome::Waiting);
+        assert_eq!(vote_outcome(2, 0, 2, 0), VoteOutcome::Pass);
+        // 3 players: 2 yes pass; one no already reaches 3/2 == 1 (stock).
+        assert_eq!(vote_outcome(1, 1, 3, 0), VoteOutcome::Fail);
+        assert_eq!(vote_outcome(2, 1, 3, 0), VoteOutcome::Pass);
+        assert_eq!(vote_outcome(1, 0, 3, 0), VoteOutcome::Waiting);
+        // 2 players, one no: half voted no.
+        assert_eq!(vote_outcome(1, 1, 2, 0), VoteOutcome::Fail);
+        assert_eq!(vote_outcome(0, 1, 1, 0), VoteOutcome::Fail);
+        // Nobody playing: never passes, fails at the window.
+        assert_eq!(vote_outcome(1, 0, 0, 0), VoteOutcome::Waiting);
+        assert_eq!(vote_outcome(1, 0, 0, VOTE_TIME_MS), VoteOutcome::Fail);
+        // The time check wins over a majority reached at the same instant,
+        // exactly like the pristine `CheckVote` order.
+        assert_eq!(vote_outcome(5, 0, 5, VOTE_TIME_MS), VoteOutcome::Fail);
+    }
+
+    #[test]
+    fn vote_display_uses_the_stock_box_string() {
+        assert_eq!(vote_display(VOTE_KIND_FRAGLIMIT, 30), "fraglimit 30");
+        assert_eq!(vote_display(VOTE_KIND_TIMELIMIT, 0), "timelimit 0");
+        // cgame localizes this prefix.
+        assert_eq!(vote_display(VOTE_KIND_RESTART, 0), "map_restart");
+    }
+
+    /// D-033: the ready press is the stock attack/use **edge**, not a held key.
+    #[test]
+    fn intermission_ready_is_an_attack_or_use_press() {
+        assert!(intermission_ready_press(0, BUTTON_ATTACK));
+        assert!(intermission_ready_press(BUTTON_ATTACK, BUTTON_USE_HOLDABLE));
+        // Held keys are not a new press.
+        assert!(!intermission_ready_press(BUTTON_ATTACK, BUTTON_ATTACK));
+        assert!(!intermission_ready_press(
+            BUTTON_USE_HOLDABLE,
+            BUTTON_USE_HOLDABLE
+        ));
+        // Release, then press again.
+        assert!(!intermission_ready_press(BUTTON_ATTACK, 0));
+        assert!(intermission_ready_press(
+            0,
+            BUTTON_ATTACK | BUTTON_USE_HOLDABLE
+        ));
+        // Alt attack (2) is not one of the stock ready buttons.
+        assert!(!intermission_ready_press(0, 2));
+    }
+
+    /// D-033: the stock exit rule narrowed to the match (5 s minimum, all
+    /// ready, or 10 s after the first ready; a bot-only match exits at 5 s).
+    #[test]
+    fn intermission_exit_rule_mirrors_the_stock() {
+        let start = 10_000;
+        // Never before five seconds.
+        assert!(!intermission_should_exit(start, 0, 4, 0, 4, start + 4_999));
+        // At five seconds with everyone ready: exit.
+        assert!(intermission_should_exit(start, 0, 4, 0, 4, start + 5_000));
+        // One ready and one not: wait, then the 10 s window.
+        assert!(!intermission_should_exit(start, 0, 1, 1, 2, start + 5_000));
+        assert!(!intermission_should_exit(
+            start,
+            start + 6_000,
+            1,
+            1,
+            2,
+            start + 15_999
+        ));
+        assert!(intermission_should_exit(
+            start,
+            start + 6_000,
+            1,
+            1,
+            2,
+            start + 16_000
+        ));
+        // Nobody ready: wait (the caller clears the ready timer).
+        assert!(!intermission_should_exit(start, 0, 0, 2, 2, start + 60_000));
+        // No human viewers (bot-only): exit at the minimum.
+        assert!(!intermission_should_exit(start, 0, 0, 0, 0, start + 4_999));
+        assert!(intermission_should_exit(start, 0, 0, 0, 0, start + 5_000));
+        // Not in an intermission at all.
+        assert!(!intermission_should_exit(0, 0, 4, 0, 4, 900_000));
+    }
+
+    /// D-032: the stock timer is `cg.time - cgs.levelStartTime`; a match that
+    /// has not played starts at "now" (0 elapsed), a running one at its own
+    /// first-play time.
+    #[test]
+    fn the_client_timer_base_is_the_matches_own_start() {
+        assert_eq!(client_time_base(0, 12_345), 12_345);
+        assert_eq!(client_time_base(0, 0), 1);
+        assert_eq!(client_time_base(40_000, 900_000), 40_000);
+    }
+
+    /// D-032: the per-viewer `CS_SERVERINFO` changes only the two limits the
+    /// stock `CG_ParseServerinfo` reads for the timer/frag warnings.
+    #[test]
+    fn the_per_view_serverinfo_carries_the_matches_limits() {
+        let global = b"\\sv_hostname\\My Server\\mapname\\mp/duel1\\timelimit\\20\\fraglimit\\30\\g_gametype\\3";
+        let info = match_serverinfo(global, 15, 50);
+        assert_eq!(info_value_bytes(&info, b"timelimit"), Some(&b"15"[..]));
+        assert_eq!(info_value_bytes(&info, b"fraglimit"), Some(&b"50"[..]));
+        assert_eq!(info_value_bytes(&info, b"mapname"), Some(&b"mp/duel1"[..]));
+        assert_eq!(
+            info_value_bytes(&info, b"sv_hostname"),
+            Some(&b"My Server"[..])
+        );
+        assert_eq!(info_value_bytes(&info, b"g_gametype"), Some(&b"3"[..]));
+        // Missing keys are appended, 0 stays a real value (unlimited).
+        let bare = b"\\mapname\\mp/ctf1";
+        let info = match_serverinfo(bare, 0, 0);
+        assert_eq!(info_value_bytes(&info, b"timelimit"), Some(&b"0"[..]));
+        assert_eq!(info_value_bytes(&info, b"fraglimit"), Some(&b"0"[..]));
+        assert_eq!(info_value_bytes(&info, b"mapname"), Some(&b"mp/ctf1"[..]));
     }
 
     /// Reported bug: the last kill of a TFFA instance moved its players to
@@ -6610,13 +8138,21 @@ mod tests {
 
     /// D-006.11: promotion keeps the identity rosters — the finished game's
     /// memory lives in its own slot and the promoted slot is the one cleared.
+    /// D-032: the surviving game's limits, clock and vote move with it.
     #[test]
     fn promoting_a_created_match_keeps_the_other_ids_rosters() {
         let mut matches = [state::TffaMatch::default(); TOTAL_MATCH_SLOTS];
         matches[MAIN_MATCH as usize].active = true;
         matches[MAIN_MATCH as usize].remembered[5] = TEAM_RED as u8;
+        matches[MAIN_MATCH as usize].frag_limit = 10;
         matches[1].active = true;
         matches[1].remembered[6] = TEAM_BLUE as u8;
+        matches[1].frag_limit = 30;
+        matches[1].time_limit = 15;
+        matches[1].started_at = 40_000;
+        matches[1].vote.active = true;
+        matches[1].vote.kind = VOTE_KIND_FRAGLIMIT;
+        matches[1].vote.value = 20;
         let mut table = [MAIN_MATCH; MAX_CLIENTS];
         table[0] = 1;
         promote_into_main(&mut matches, &mut table, 1, 2, 1, &[0]);
@@ -6626,6 +8162,15 @@ mod tests {
         assert_eq!(matches[MAIN_MATCH as usize].remembered[5], TEAM_RED as u8);
         assert!(!matches[1].has_remembered());
         assert_eq!(table[0], MAIN_MATCH);
+        // The surviving game's own rules travelled with it.
+        assert_eq!(matches[MAIN_MATCH as usize].frag_limit, 30);
+        assert_eq!(matches[MAIN_MATCH as usize].time_limit, 15);
+        assert_eq!(matches[MAIN_MATCH as usize].started_at, 40_000);
+        assert!(matches[MAIN_MATCH as usize].vote.active);
+        assert_eq!(matches[MAIN_MATCH as usize].vote.value, 20);
+        assert_eq!(matches[1].frag_limit, 0);
+        assert_eq!(matches[1].started_at, 0);
+        assert!(!matches[1].vote.active);
     }
 
     /// A full map change (or a lowered match limit) drops the memory and the
@@ -6634,19 +8179,27 @@ mod tests {
     fn a_full_map_change_drops_a_remembered_roster() {
         let mut t = state::TffaState::default();
         t.matches[2].remembered[6] = TEAM_RED as u8;
+        t.matches[2].started_at = 12_345;
+        t.matches[2].vote.active = true;
         t.home[6] = 2;
         assert!(!reset_round_state(&mut t, false, MAX_MATCHES));
         assert!(!t.matches[2].active);
         assert!(!t.matches[2].has_remembered());
+        assert_eq!(t.matches[2].started_at, 0);
+        assert!(!t.matches[2].vote.active);
         assert_eq!(t.pending_join[6], REMEMBERED_NONE);
         assert_eq!(t.home[6], MAIN_MATCH);
 
         let mut t = state::TffaState::default();
         t.matches[5].remembered[6] = TEAM_BLUE as u8;
+        t.matches[5].started_at = 12_345;
+        t.matches[MAIN_MATCH as usize].started_at = 12_345;
         t.home[6] = 5;
         assert!(!reset_round_state(&mut t, true, 3));
         assert!(!t.matches[5].active);
         assert!(!t.matches[5].has_remembered());
+        assert_eq!(t.matches[5].started_at, 0);
+        assert_eq!(t.matches[MAIN_MATCH as usize].started_at, 0);
         assert_eq!(t.client_match[6], MAIN_MATCH);
         assert_eq!(t.home[6], MAIN_MATCH);
         assert_eq!(t.pending_join[6], REMEMBERED_NONE);

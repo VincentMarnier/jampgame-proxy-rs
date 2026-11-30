@@ -192,3 +192,16 @@
   parallel matches run: the subject is captured around the pristine `SetTeam`
   call and the connect forward, and the `G_SEND_SERVER_COMMAND` trap fans the
   `cp` out to that match's viewers instead of the whole server.
+- `0032-per-instance-limits.md` — per-match TFFA `fraglimit`/`timelimit`,
+  in-instance `rcon` and `callvote`, and per-instance `map_restart`: limits are
+  seeded from the server at creation, each match has its own clock, the
+  rcon sender's `effective_match` (or the voting match) is the only target, the
+  stock vote box is driven per viewer, a local restart resets tallies,
+  respawns players and rebuilds a created instance's world, and each viewer's
+  client gets its match's `CS_LEVEL_START_TIME` and a `CS_SERVERINFO` copy with
+  that match's `timelimit`/`fraglimit`.
+- `0033-match-intermission.md` — a match that reaches its limit enters its own
+  intermission instead of returning to spectator: the stock board and READY
+  markers per viewer (`pm_type = PM_INTERMISSION`, `STAT_CLIENTS_READY`,
+  `CS_INTERMISSION`, `DeathmatchScoreboardMessage`), the stock ready/exit rule
+  scoped to the match, and a local restart of that match only.

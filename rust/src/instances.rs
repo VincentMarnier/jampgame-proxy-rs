@@ -28,9 +28,9 @@ use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use crate::sdk::{
     CONTENTS_TRIGGER, CS_CLIENT_DUELHEALTHS, CS_CLIENT_DUELISTS, CS_PLAYERS, CS_SCORES1,
     CS_SCORES2, ENTITYNUM_MAX_NORMAL, ET_EVENTS, ET_MOVER, ET_NPC, G_LINKENTITY, MAX_CLIENTS,
-    MAX_GENTITIES, MAX_NETNAME, OFFSET_GCLIENT_PERS, OFFSET_GCLIENT_PS, OFFSET_GCLIENT_SESS,
-    OFFSET_GENTITY_ACTIVATOR, OFFSET_GENTITY_BLOCKED, OFFSET_GENTITY_CLIENT, OFFSET_GENTITY_ENEMY,
-    OFFSET_GENTITY_GHOUL2, OFFSET_GENTITY_INUSE, OFFSET_GENTITY_LAST_ENEMY,
+    MAX_GENTITIES, MAX_NETNAME, MAX_STRING_CHARS, OFFSET_GCLIENT_PERS, OFFSET_GCLIENT_PS,
+    OFFSET_GCLIENT_SESS, OFFSET_GENTITY_ACTIVATOR, OFFSET_GENTITY_BLOCKED, OFFSET_GENTITY_CLIENT,
+    OFFSET_GENTITY_ENEMY, OFFSET_GENTITY_GHOUL2, OFFSET_GENTITY_INUSE, OFFSET_GENTITY_LAST_ENEMY,
     OFFSET_GENTITY_NEXT_TRAIN, OFFSET_GENTITY_PARENT, OFFSET_GENTITY_PREV_TRAIN,
     OFFSET_GENTITY_R_CONTENTS, OFFSET_GENTITY_R_LINKED, OFFSET_GENTITY_R_OWNER,
     OFFSET_GENTITY_REACHED, OFFSET_GENTITY_S_ETYPE, OFFSET_GENTITY_S_NUMBER, OFFSET_GENTITY_TARGET,
@@ -552,6 +552,49 @@ pub(crate) fn reliable_pressure(client_num: c_int) -> bool {
     backlog_is_pressured(reliable_backlog(client_num))
 }
 
+/// One configstring update framed as the engine frames it: a single `cs`, or
+/// `bcs0`/`bcs1`/`bcs2` chunks when the value does not fit `MAX_STRING_CHARS`
+/// (`SV_SetConfigstring`, `sv_init.cpp`; the client reassembles them in
+/// `cl_cgame.cpp`). The per-viewer `CS_SERVERINFO` copy can reach that size.
+fn cs_command_batches(index: i32, value: &[u8]) -> Vec<Vec<u8>> {
+    let max_chunk = MAX_STRING_CHARS - 24; // the engine's own 1000
+    if value.len() < max_chunk {
+        return vec![cs_command("cs", index, value)];
+    }
+    let mut batches = Vec::new();
+    let mut sent = 0usize;
+    let mut remaining = value.len();
+    while remaining > 0 {
+        let command = if sent == 0 {
+            "bcs0"
+        } else if remaining < max_chunk {
+            "bcs2"
+        } else {
+            "bcs1"
+        };
+        let take = (max_chunk - 1).min(remaining);
+        batches.push(cs_command(command, index, &value[sent..sent + take]));
+        sent += take;
+        remaining -= take;
+    }
+    batches
+}
+
+/// One `cs`/`bcs*` line, with the quoting/framing bytes escaped.
+fn cs_command(command: &str, index: i32, value: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(value.len() + 16);
+    msg.extend_from_slice(format!("{command} {index} \"").as_bytes());
+    for &byte in value {
+        msg.push(match byte {
+            b'"' => b'\'',
+            b'\n' | b'\r' => b' ',
+            byte => byte,
+        });
+    }
+    msg.extend_from_slice(b"\"\n");
+    msg
+}
+
 /// Send `cs <index> "<value>"` to one client (the same wire format the
 /// engine's own `SV_SetConfigstring` broadcast uses, so the client's
 /// `gameState` updates identically). `"` becomes `'` and CR/LF become spaces
@@ -623,21 +666,13 @@ pub(crate) fn send_cs_to_client_bytes(client_num: c_int, index: i32, value: &[u8
         }
         return false;
     }
-    let mut msg = Vec::with_capacity(value.len() + 16);
-    msg.extend_from_slice(format!("cs {index} \"").as_bytes());
-    for &byte in value {
-        msg.push(match byte {
-            b'"' => b'\'',
-            b'\n' | b'\r' => b' ',
-            byte => byte,
-        });
+    for batch in cs_command_batches(index, value) {
+        let Ok(cmsg) = std::ffi::CString::new(batch) else {
+            return false;
+        };
+        // SAFETY: engine syscall registered; cmsg NUL-terminated.
+        unsafe { crate::syscall::send_server_command(client_num, &cmsg) };
     }
-    msg.extend_from_slice(b"\"\n");
-    let Ok(cmsg) = std::ffi::CString::new(msg) else {
-        return false;
-    };
-    // SAFETY: engine syscall registered; cmsg NUL-terminated.
-    unsafe { crate::syscall::send_server_command(client_num, &cmsg) };
     // A changed `CS_PLAYERS` entry makes cgame rebuild that player's
     // clientinfo (`CG_NewClientInfo`, `cg_players.c:1499`). With
     // `cg_deferPlayers` on (the default) a team change can make it copy another
@@ -671,25 +706,17 @@ fn send_cs_now(client_num: c_int, index: i32, value: &str) -> bool {
 }
 
 /// Byte form of [`send_cs_now`] (a `CS_PLAYERS` base is raw single-byte text).
-fn send_cs_now_bytes(client_num: c_int, index: i32, value: &[u8]) -> bool {
+pub(crate) fn send_cs_now_bytes(client_num: c_int, index: i32, value: &[u8]) -> bool {
     if !(0..MAX_CLIENTS as c_int).contains(&client_num) {
         return false;
     }
-    let mut msg = Vec::with_capacity(value.len() + 16);
-    msg.extend_from_slice(format!("cs {index} \"").as_bytes());
-    for &byte in value {
-        msg.push(match byte {
-            b'"' => b'\'',
-            b'\n' | b'\r' => b' ',
-            byte => byte,
-        });
+    for batch in cs_command_batches(index, value) {
+        let Ok(cmsg) = std::ffi::CString::new(batch) else {
+            return false;
+        };
+        // SAFETY: engine syscall registered; msg NUL-terminated.
+        unsafe { crate::syscall::send_server_command(client_num, &cmsg) };
     }
-    msg.extend_from_slice(b"\"\n");
-    let Ok(cmsg) = std::ffi::CString::new(msg) else {
-        return false;
-    };
-    // SAFETY: engine syscall registered; msg NUL-terminated.
-    unsafe { crate::syscall::send_server_command(client_num, &cmsg) };
     true
 }
 
@@ -2820,6 +2847,36 @@ pub fn broadcast_cs_players_slot(slot: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D-032: a per-viewer serverinfo copy can exceed one reliable command;
+    /// the proxy frames it exactly like `SV_SetConfigstring` (`bcs0/1/2`), so
+    /// the client reassembles the full string.
+    #[test]
+    fn configstring_updates_use_the_engines_chunking() {
+        let small = cs_command_batches(0, b"\\mapname\\mp/duel1");
+        assert_eq!(small.len(), 1);
+        assert!(small[0].starts_with(b"cs 0 \"\\mapname"));
+        assert!(small[0].ends_with(b"\"\n"));
+
+        let big = vec![b'x'; 2000];
+        let batches = cs_command_batches(0, &big);
+        assert_eq!(batches.len(), 3);
+        assert!(batches[0].starts_with(b"bcs0 0 \""));
+        assert!(batches[1].starts_with(b"bcs1 0 \""));
+        assert!(batches[2].starts_with(b"bcs2 0 \""));
+        let joined: Vec<u8> = batches
+            .iter()
+            .flat_map(|batch| {
+                let start = batch.windows(3).position(|w| w == &b"0 \""[..]).unwrap() + 3;
+                let end = batch.len() - 2; // the chunk's closing quote + newline
+                batch[start..end].to_vec()
+            })
+            .collect();
+        assert_eq!(joined, big);
+        for batch in &batches {
+            assert!(batch.len() < MAX_STRING_CHARS);
+        }
+    }
 
     #[test]
     fn a_team_change_notice_is_a_centre_print() {

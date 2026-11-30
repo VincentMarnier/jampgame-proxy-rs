@@ -37,6 +37,9 @@ docs/ holds the reverse-engineering evidence, the architecture notes and the dec
 - docs/decisions/0028-ping-equalize.md — ping equalisation (`proxy_sv_pingEqualize`): a server-side delay added to low-ping players' inbound usercmds, target = min(cap, slowest ping), 500 ms/deadband tracking, the 1 ms/command ramp, the `ps.ping` display and `eff` netStatus column, and the prediction-window cap rationale.
 - docs/decisions/0029-demo-listing-metadata.md — `/demos` metadata decoded from closed demo files, the HTTP cache and its limits.
 - docs/decisions/0030-team-shuffle.md — the `callvote shuffle <players per team>` vote (`proxy_sv_teamShuffle`, `proxy_sv_teamShuffleMinTeamSize`), the 30 s `/ready` window, the pristine-`SetTeam` spectator reset and the balanced equal-team placement rule.
+- docs/decisions/0031-instance-local-team-notices.md — team-change centre prints stay inside the joining player's instance.
+- docs/decisions/0032-per-instance-limits.md — per-instance TFFA limits (`fraglimit`/`timelimit`), votes and restarts: each match owns its limits (seeded from the server), in-instance `rcon` and `callvote` change only that match, a match-only `map_restart` resets its tallies, respawns its players and rebuilds its doors/items, and each viewer's stock client is pointed at that match's clock and limits (`CS_LEVEL_START_TIME` + a per-viewer `CS_SERVERINFO`).
+- docs/decisions/0033-match-intermission.md — a match that reaches its limit enters its own intermission: the stock board, READY markers and ready/exit rule scoped to that match, then a local restart of only that match (other matches keep playing).
 - docs/decisions/README.md — index of the decision records.
 
 Source authority (game vs engine)

@@ -323,6 +323,7 @@ pub fn clear_match(id: u8) {
 /// Carry a promoted instance's lock state into main (it becomes the surviving
 /// game) and clear the slot it was promoted from, so the surviving game keeps
 /// the promoted instance's caps and its grace cancellation.
+#[allow(dead_code)] // D-033 replaced the main-promotion path
 pub fn promote_match(id: u8) {
     if id == tffa::MAIN_MATCH || id as usize >= tffa::TOTAL_MATCH_SLOTS {
         return;

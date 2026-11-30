@@ -713,6 +713,7 @@ def run_batch(
     request_table=True,
     seed=1,
     server_sets=(),
+    rcon_command=None,
 ):
     """One server run with a set of synthetic clients."""
     extra_args = []
@@ -761,12 +762,27 @@ def run_batch(
         start = time.monotonic()
         table_requested = False
         joined = False
+        rcon_sent = False
         hard_stop = duration + 2.0
         while True:
             now_ms = time.monotonic() * 1000.0
             elapsed = time.monotonic() - start
             if elapsed >= hard_stop:
                 break
+            if (
+                rcon_command
+                and not rcon_sent
+                and elapsed >= 5.0
+                and all(c.connected for c in clients)
+            ):
+                # OOB rcon from each client's own game socket, exactly like the
+                # stock CL_Rcon_f: the proxy attributes it to that client's
+                # instance by the source address (D-032.2).
+                for c in clients:
+                    c.link.sock.send(
+                        b"\xff\xff\xff\xffrcon test " + rcon_command.encode("latin-1")
+                    )
+                rcon_sent = True
             if join_after and not joined and elapsed >= join_after:
                 # Synthetic clients connect as free spectators (the game never
                 # auto-joins FFA); the ping-equalisation population rule needs
@@ -1064,6 +1080,12 @@ def main():
         help="equalize mode: fixed one-way delay of the slow client (client1)",
     )
     ap.add_argument("--duration", type=float, default=15.0)
+    ap.add_argument(
+        "--rcon",
+        default=None,
+        help="single mode: send this rcon payload from each synthetic client's "
+        "socket 5 s in (server rconpassword must be 'test')",
+    )
     ap.add_argument("--full-grid", action="store_true")
     ap.add_argument("--max-batches", type=int, default=0, help="matrix smoke test: stop after N batches")
     ap.add_argument(
@@ -1105,6 +1127,7 @@ def main():
             jitter_ms=args.jitter_ms,
             delay_ms=args.delay_ms,
             server_sets=args.server_sets,
+            rcon_command=args.rcon,
         )
         with open(os.path.join(args.artifacts, "a2_single.json"), "w") as fh:
             json.dump(run, fh, indent=1)

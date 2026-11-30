@@ -657,18 +657,72 @@ impl Default for TeamLock {
     }
 }
 
+/// One in-progress `callvote` of a parallel TFFA match (D-032). The vote lives
+/// in the match slot: closing the match, restarting it, or a new round drops it
+/// with the rest of the slot's transient state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TffaVote {
+    pub active: bool,
+    /// `crate::tffa::VOTE_KIND_*`: fraglimit, timelimit or map_restart.
+    pub kind: u8,
+    /// The new limit (`fraglimit`/`timelimit` votes), unused for a restart.
+    pub value: i32,
+    /// `level.time` when the vote started (the client's 30 s countdown base).
+    pub start: i32,
+    pub yes: i32,
+    pub no: i32,
+    /// `level.time` after which a passed vote's effect runs (the stock 3 s
+    /// execution delay); `0` while the vote is undecided.
+    pub execute_at: i32,
+    /// Which clients have already voted (`PSG_VOTED` equivalent), so one client
+    /// cannot vote twice.
+    pub voted: [bool; MAX_CLIENTS],
+}
+
 /// One parallel TFFA match: proxy-side score copy. The game's global
 /// `level.teamScores` is kept neutralised (see `tffa::on_add_score`) so the
 /// pristine `CheckExitRules` never fires early; each match is compared against
-/// the shared server `fraglimit` independently.
+/// its own fraglimit and time limit (D-032) independently.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TffaMatch {
     pub active: bool,
     pub red: i32,
     pub blue: i32,
-    /// `level.time` when the match's outcome was decided (fraglimit hit, or
-    /// the shared timelimit expired untied), `0` while it is still being
-    /// played. The match keeps running until `tffa::END_DELAY_MS` elapsed —
+    /// This match's own fraglimit (`0` = no fraglimit). Seeded from the
+    /// server's `fraglimit` when the match is created, then changed only by an
+    /// in-instance `rcon fraglimit` or a passed `callvote fraglimit` (D-032).
+    pub frag_limit: i32,
+    /// This match's own time limit in minutes (`0` = no expiry; the clock still
+    /// runs for the HUD), seeded from the server's `timelimit` at creation
+    /// (D-032).
+    pub time_limit: i32,
+    /// `level.time` when the match's own clock started — the first frame it had
+    /// a **playing** client (connected, not spectator) — `0` while it has never
+    /// been played. The clock runs whether or not a time limit is set: it is
+    /// the elapsed time every viewer's stock HUD shows, and `time_limit` is
+    /// measured against it. Started lazily so an idle main slot on a
+    /// long-running map never starts before it is first played. Reset with the
+    /// tallies at `GAME_INIT`.
+    pub started_at: i32,
+    /// The match's in-progress `callvote`, if any (D-032).
+    pub vote: TffaVote,
+    /// `level.time` when the match entered its **own** intermission (D-033);
+    /// `0` while it is being played. The match keeps its active state, final
+    /// tallies and players (frozen with `pm_type = PM_INTERMISSION`); a local
+    /// restart ends the intermission. The global map intermission is
+    /// `TffaState::intermission` and is unrelated.
+    pub intermission_at: i32,
+    /// Clients that pressed the stock ready button (attack/use) during this
+    /// match's intermission (D-033). Bots and clients outside the match never
+    /// set it.
+    pub inter_ready: [bool; MAX_CLIENTS],
+    /// `level.time` of the first ready press (the stock 10 s exit window); `0`
+    /// while nobody is ready.
+    pub inter_ready_since: i32,
+    /// `level.time` when the match's outcome was decided (fraglimit hit, or a
+    /// timelimit — the shared one or the match's own clock — expired untied),
+    /// `0` while it is still being played. The match keeps running until
+    /// `tffa::END_DELAY_MS` elapsed —
     /// the pristine `LogExit` → `BeginIntermission` delay — and its damage is
     /// void in the meantime, exactly like the pristine
     /// `level.intermissionQueued` window (`g_combat.c:4520-4524`).
@@ -698,6 +752,13 @@ impl TffaMatch {
     /// or moved to spectator yet.
     pub fn ending(&self) -> bool {
         self.active && self.end_queued_at != 0
+    }
+
+    /// Whether the match is serving its own intermission (D-033): players are
+    /// frozen with `PM_INTERMISSION`, the final board is up, and a local
+    /// restart will follow. Its damage is void like the end-of-match window.
+    pub fn in_intermission(&self) -> bool {
+        self.active && self.intermission_at != 0
     }
 
     /// Whether joining a team in this match needs the password.
@@ -987,6 +1048,32 @@ pub struct TffaState {
     /// restarted by rcon, then `addbot`), which would otherwise leave the
     /// feature disabled for the whole map.
     pub restart_grace_frames: u8,
+    /// Match slots with a per-instance `map_restart` waiting for the next frame
+    /// start (D-032), where the instance world can be released and rebuilt
+    /// between game frames. Bit `n` = runtime slot `n`.
+    pub local_restart: u32,
+    /// The match slot whose vote box each viewer currently holds
+    /// (`crate::tffa::VOTE_SHOWN_NONE` = none yet). Used to push the right
+    /// per-viewer `CS_VOTE_*` box when a viewer joins, follows another match or
+    /// their match's vote starts/ends (D-032).
+    pub vote_shown: [u8; MAX_CLIENTS],
+    /// The match slot whose clock/serverinfo each viewer currently holds
+    /// (`crate::tffa::VOTE_SHOWN_NONE` = none yet). Drives the per-viewer
+    /// `CS_LEVEL_START_TIME` and `CS_SERVERINFO` (`timelimit`/`fraglimit`) so the
+    /// stock client shows its own match's time and limits (D-032).
+    pub time_shown: [u8; MAX_CLIENTS],
+    /// A global `CS_SERVERINFO`/`CS_LEVEL_START_TIME` broadcast overwrote the
+    /// per-viewer values; the next frame re-pushes them (D-032). Set from the
+    /// configstring trap, consumed in `on_run_frame_post`.
+    pub time_resync: bool,
+    /// The last usercmd buttons seen for each client, so a held attack/use key
+    /// is not read as a ready press at the start of a match intermission
+    /// (D-033).
+    pub inter_buttons: [i32; MAX_CLIENTS],
+    /// Clients whose `playerState_t.pm_type` the proxy set to
+    /// `PM_INTERMISSION` for a match intermission; cleared (and the type
+    /// restored) when the match leaves it (D-033).
+    pub inter_pm: [bool; MAX_CLIENTS],
 }
 
 impl Default for TffaState {
@@ -1035,6 +1122,12 @@ impl Default for TffaState {
             spawn_pending: Vec::new(),
             enable_latched: false,
             restart_grace_frames: 0,
+            local_restart: 0,
+            vote_shown: [crate::tffa::VOTE_SHOWN_NONE; MAX_CLIENTS],
+            time_shown: [crate::tffa::VOTE_SHOWN_NONE; MAX_CLIENTS],
+            time_resync: false,
+            inter_buttons: [0; MAX_CLIENTS],
+            inter_pm: [false; MAX_CLIENTS],
         }
     }
 }

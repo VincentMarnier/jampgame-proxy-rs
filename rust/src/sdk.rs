@@ -740,6 +740,16 @@ pub const CS_VOTE_STRING: i32 = 9;
 /// `CS_VOTE_YES` / `CS_VOTE_NO` (`bg_public.h:67-68`): the running tally.
 pub const CS_VOTE_YES: i32 = 10;
 pub const CS_VOTE_NO: i32 = 11;
+/// `CS_LEVEL_START_TIME` (`bg_public.h:76`, SDK tree): the `level.time` the
+/// level started at. The stock cgame derives its elapsed timer and its
+/// 5-min/1-min warnings from `cg.time - cgs.levelStartTime`; D-032 sends each
+/// viewer its match's value. (The `codemp` tree has 22 because its
+/// configstring block differs; the SDK is authoritative for the module.)
+pub const CS_LEVEL_START_TIME: i32 = 21;
+/// `CS_INTERMISSION` (`bg_public.h:77`): "1" makes cgame treat the level as
+/// ending (voices off, intermission board). D-033 sends it per viewer while a
+/// match is in its own intermission.
+pub const CS_INTERMISSION: i32 = 22;
 /// `CS_PLAYERS = CS_ICONS + MAX_ICONS = 1131` (`bg_public.h` chain:
 /// `CS_AMBIENT_SET 37 + MAX_AMBIENT_SETS 256 → … → CS_SOUNDS 811 +
 /// MAX_SOUNDS 256 → CS_ICONS 1067 + MAX_ICONS 64`).
@@ -761,6 +771,18 @@ mod layout_pins {
     pub const OFFSET_VMCVAR_VALUE: usize = 8;
     pub const OFFSET_VMCVAR_INTEGER: usize = 12;
     pub const OFFSET_VMCVAR_STRING: usize = 16;
+
+    /// Configstring indices the cgame reads (`bg_public.h` in the SDK tree).
+    #[test]
+    fn configstring_indices_match_the_sdk() {
+        assert_eq!(super::CS_SERVERINFO, 0);
+        assert_eq!(super::CS_VOTE_TIME, 8);
+        assert_eq!(super::CS_VOTE_STRING, 9);
+        assert_eq!(super::CS_VOTE_YES, 10);
+        assert_eq!(super::CS_VOTE_NO, 11);
+        assert_eq!(super::CS_LEVEL_START_TIME, 21);
+        assert_eq!(super::CS_INTERMISSION, 22);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -890,6 +912,24 @@ pub const OFFSET_ENTITY_POWERUPS: usize = 292;
 
 /// `offsetof(playerState_t, stats)` — `int[MAX_STATS]` (STAT_HEALTH/STAT_ARMOR).
 pub const OFFSET_PS_STATS: usize = 244;
+/// `offsetof(playerState_t, pm_type)` (`commandTime 0`, `pm_type 4`).
+pub const OFFSET_PS_PM_TYPE: usize = 4;
+/// `STAT_CLIENTS_READY` (`bg_public.h`: `HEALTH 0`, `HOLDABLE_ITEM 1`,
+/// `HOLDABLE_ITEMS 2`, `PERSISTANT_POWERUP 3`, `WEAPONS 4`, `ARMOR 5`,
+/// `DEAD_YAW 6`, `CLIENTS_READY 7`): the intermission-ready bitmask the stock
+/// scoreboard draws.
+pub const STAT_CLIENTS_READY: usize = 7;
+/// `pmtype_t` (`bg_public.h`): `PM_INTERMISSION` freezes the client and makes
+/// cgame draw the intermission board (`CG_Draw2D`).
+pub const PM_NORMAL: i32 = 0;
+pub const PM_SPECTATOR: i32 = 4;
+pub const PM_INTERMISSION: i32 = 7;
+/// `BUTTON_ATTACK` / `BUTTON_USE_HOLDABLE` (`q_shared.h:2451,2453`): either is
+/// the stock intermission "ready" press (`ClientIntermissionThink`).
+pub const BUTTON_ATTACK: i32 = 1;
+pub const BUTTON_USE_HOLDABLE: i32 = 4;
+/// `offsetof(usercmd_t, buttons)` (`serverTime 0`, `angles[3] 4`).
+pub const OFFSET_USERCMD_BUTTONS: usize = 16;
 /// `offsetof(playerState_t, ping)` — "server to game info for scoreboard"
 /// (`q_shared.h:2252`). The engine's `SV_CalcPings` writes `cl->ping` and
 /// copies it into `ps->ping` every `SV_Frame` before `GAME_RUN_FRAME`; the game
@@ -1349,8 +1389,10 @@ mod tests {
         assert_eq!(OFFSET_SVS_SNAPFLAG_SERVER_BIT, 8);
         assert_eq!(SIZEOF_PLAYER_STATE, 1552);
         assert_eq!(OFFSET_PS_COMMAND_TIME, 0);
+        assert_eq!(OFFSET_PS_PM_TYPE, 4);
         assert_eq!(OFFSET_PS_PM_FLAGS, 12);
         assert_eq!(OFFSET_PS_ORIGIN, 20);
+        assert_eq!(OFFSET_USERCMD_BUTTONS, 16);
         assert_eq!(OFFSET_PS_VIEWHEIGHT, 196);
         assert_eq!(OFFSET_PS_PING, 524);
         assert_eq!(OFFSET_PS_M_I_VEHICLE_NUM, 1436);

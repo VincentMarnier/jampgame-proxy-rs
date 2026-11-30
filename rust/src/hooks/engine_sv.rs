@@ -40,6 +40,10 @@ pub struct Netadr {
     pub port: u16,
 }
 
+// The engine stores exactly these 20 bytes in `netchan.remoteAddress`; the rcon
+// source is compared to them byte for byte (D-032).
+const _: () = assert!(core::mem::size_of::<Netadr>() == 20);
+
 /// `netadr_t.type` for a loopback address (`NA_LOOPBACK`).
 const NA_LOOPBACK: i32 = 2;
 
@@ -363,9 +367,87 @@ pub unsafe extern "C" fn svc_remote_command(from: Netadr, msg: usize) {
     // (`com_write_config_f`), so `vstr`/`exec` and the console are covered
     // too.
 
+    // D-032: an admin's `timelimit`/`fraglimit`/`map_restart` applies to the
+    // TFFA they are in or watching, not the global cvar/map. The password was
+    // validated above; the source address identifies the client (the server's
+    // own console is not a client and keeps the global meaning).
+    if valid {
+        let slot = client_slot_for_address(&from);
+        // One line per accepted rcon: which client (if any) the source maps
+        // to, so a global fallback is visible in the server log (D-032.2).
+        eprintln!(
+            "----- proxy-rs: rcon from {} -> slot {:?}",
+            netadr_string(&from),
+            slot
+        );
+        if let Some(slot) = slot {
+            // SAFETY: Cmd_Argv/Cmd_Argc are valid in the connectionless command
+            // context; every returned string is NUL-terminated.
+            let (name, value) = unsafe {
+                let name = engine::cmd_argv(2);
+                if name.is_null() {
+                    (None, None)
+                } else {
+                    let name = Some(CStr::from_ptr(name).to_bytes());
+                    let value = (engine::cmd_argc() > 3)
+                        .then(|| engine::cmd_argv(3))
+                        .filter(|arg| !arg.is_null())
+                        .map(|arg| CStr::from_ptr(arg).to_bytes());
+                    (name, value)
+                }
+            };
+            if let Some(name) = name {
+                if crate::tffa::handle_admin_rcon(slot as c_int, name, value) {
+                    return;
+                }
+            }
+        }
+    }
+
     // SAFETY: trampoline attached at GAME_INIT; args forwarded unchanged.
     let original = original_call(crate::hooks::engine_hook_original_svc_remote_command);
     unsafe { original(from, msg) };
+}
+
+/// `netadrtype_t` values used by [`netadr_matches`].
+const NA_IP: i32 = 4;
+const NA_IPX: i32 = 5;
+
+/// `NET_CompareAdr` (`net_chan.cpp:436`): for an IPv4 address the engine
+/// compares only `ip` and `port`. The unused `ipx[10]` bytes of a packet source
+/// are not initialised by the network layer, so a raw 20-byte memcmp against a
+/// client's `netchan.remoteAddress` fails (the last bytes differ) — the first
+/// build of D-032.2 did exactly that and never found the sending client.
+fn netadr_matches(a: &Netadr, b: &Netadr) -> bool {
+    if a.kind != b.kind {
+        return false;
+    }
+    match a.kind {
+        NA_LOOPBACK => true,
+        NA_IP => a.ip == b.ip && a.port == b.port,
+        NA_IPX => a.ipx == b.ipx && a.port == b.port,
+        _ => false,
+    }
+}
+
+/// The client slot whose netchan remote address is `adr`, if any. Used to
+/// attribute an `rcon` command to the instance its sender is in or watching
+/// (D-032); a non-client source (or a spoofed address) yields `None`.
+pub fn client_slot_for_address(adr: &Netadr) -> Option<usize> {
+    // `svs.clients` is allocated for `sv_maxclients`, which can be smaller than
+    // `MAX_CLIENTS`; reading a slot above it would walk far past the array
+    // (`client_t` is ~325 KiB) and fault.
+    // SAFETY: engine syscall registered and the cvar latched.
+    let maxclients = unsafe { syscall::cvar_variable_integer_value(c"sv_maxclients") }
+        .clamp(0, MAX_CLIENTS as i32) as usize;
+    (0..maxclients).find(|&slot| {
+        // SAFETY: engine memory layer initialised (hooks only run after GAME_INIT).
+        let current = unsafe { client_address_bytes(slot) };
+        // SAFETY: the 20 bytes are a netadr_t copy; read_unaligned allows any
+        // alignment of the local array.
+        let current = unsafe { core::ptr::read_unaligned(current.as_ptr() as *const Netadr) };
+        netadr_matches(adr, &current)
+    })
 }
 
 /// Whether `supplied` matches the engine's current `sv_rconpassword`.

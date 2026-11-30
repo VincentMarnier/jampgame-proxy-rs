@@ -395,6 +395,15 @@ pub unsafe extern "C" fn client_think_real(ent: usize) {
         }
     };
 
+    // D-033: a player or watcher of a match in its own intermission is frozen
+    // (skip the pristine think, exactly like the stock global intermission's
+    // early return) and its attack/use press marks it ready.
+    let ent_client_ptr = unsafe { ent_client(ent) };
+    // SAFETY: ent_client_ptr is the live gclient of this think (or 0).
+    if unsafe { crate::tffa::intermission_think(client_num, ent_client_ptr) } {
+        return;
+    }
+
     let min_jump_time = state::with_state(|s| s.cvars[crate::state::CVAR_MIN_JUMP_TIME].integer);
     if min_jump_time > 0 && (0..MAX_CLIENTS as c_int).contains(&client_num) {
         let ent_cl = unsafe { ent_client(ent) };
@@ -881,6 +890,12 @@ pub fn run_begin_intermission() {
 /// No-op when `proxy_sv_enableEndGameStats` is off. Called from
 /// `tffa::on_run_frame_post` after the fraglimit, *not* via intermission.
 pub fn print_tffa_match_stats(members: &[c_int]) {
+    print_tffa_match_stats_in(members, None);
+}
+
+/// [`print_tffa_match_stats`] for one match: `instance` restricts the
+/// spectator recipients to viewers whose effective match is that slot (D-033).
+pub fn print_tffa_match_stats_in(members: &[c_int], instance: Option<u8>) {
     if !end_game_stats_enabled() || members.is_empty() {
         return;
     }
@@ -891,7 +906,7 @@ pub fn print_tffa_match_stats(members: &[c_int]) {
     // stored CS_PLAYERS bases (`t` team) instead of raw game reads: every
     // team change (including the finish-moves above) refreshes the base via
     // ClientUserinfoChanged, so it is current here.
-    let specs: Vec<c_int> = state::with_state(|s| {
+    let candidates: Vec<c_int> = state::with_state(|s| {
         (0..MAX_CLIENTS as c_int)
             .filter(|cn| {
                 if members.contains(cn) {
@@ -907,6 +922,11 @@ pub fn print_tffa_match_stats(members: &[c_int]) {
             })
             .collect()
     });
+    // `effective_match` takes the state lock, so filter outside it.
+    let specs: Vec<c_int> = candidates
+        .into_iter()
+        .filter(|cn| instance.is_none_or(|slot| crate::tffa::effective_match(*cn) == slot))
+        .collect();
     let mut recipients: Vec<c_int> = members.to_vec();
     recipients.extend(specs.iter().copied());
 

@@ -23,7 +23,8 @@ use core::ffi::{CStr, c_int};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sdk::{
-    CS_PLAYERS, CS_SCORES1, CS_SCORES2, CS_VOTE_TIME, G_ARGV, G_CVAR_REGISTER, G_CVAR_SET,
+    CS_INTERMISSION, CS_LEVEL_START_TIME, CS_PLAYERS, CS_SCORES1, CS_SCORES2, CS_SERVERINFO,
+    CS_VOTE_NO, CS_VOTE_STRING, CS_VOTE_TIME, CS_VOTE_YES, G_ARGV, G_CVAR_REGISTER, G_CVAR_SET,
     G_CVAR_UPDATE, G_CVAR_VARIABLE_INTEGER_VALUE, G_CVAR_VARIABLE_STRING_BUFFER, G_DROP_CLIENT,
     G_G2_ABSURDSMOOTHING, G_G2_ADDBOLT, G_G2_ANGLEOVERRIDE, G_G2_ANIMATEG2MODELS,
     G_G2_ATTACHINSTANCETOENTNUM, G_G2_COLLISIONDETECT, G_G2_COLLISIONDETECTCACHE,
@@ -669,6 +670,16 @@ pub unsafe extern "C" fn jampgame_syscall_forward(
     // Phase 3 demo recorder: only after the engine has stored the new value.
     if command == G_SET_CONFIGSTRING {
         crate::demo::recorder::on_set_configstring(a0);
+        // D-032: the game's own `CS_VOTE_*` broadcast overwrites every client's
+        // vote box. Viewers holding a TFFA instance vote get theirs back.
+        if a0 == CS_VOTE_TIME || a0 == CS_VOTE_STRING || a0 == CS_VOTE_YES || a0 == CS_VOTE_NO {
+            crate::tffa::on_stock_vote_update();
+        }
+        // D-032: a global serverinfo spawn/update overwrote the per-viewer
+        // timer and limits; the next frame re-pushes them.
+        if a0 == CS_SERVERINFO || a0 == CS_LEVEL_START_TIME || a0 == CS_INTERMISSION {
+            crate::tffa::on_stock_time_update();
+        }
     }
     // Chat for the demo streams is buffered after the proxy accepted the
     // command (a message dropped for this recipient never reaches here); the

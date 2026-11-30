@@ -1,5 +1,10 @@
 # D-006 — Parallel self-organized TFFA matches (`proxy_parallel_tffas_*`, GT_TEAM)
 
+> **D-033 note (2026-11-30).** A match that reaches its own fraglimit/time limit
+> now enters its own intermission and restarts locally (D-033); it no longer
+> moves its members to spectator or remembers them for a return. The end-path
+> text below describes the original overlay.
+
 > **Rename note (D-026).** The cvars this record calls `proxy_tffa_enable`,
 > `proxy_tffa_maxMatches` and `proxy_tffa_maxGroupSize` are now canonically
 > `proxy_parallel_tffas_enable`, `proxy_parallel_tffas_maxMatches` and
