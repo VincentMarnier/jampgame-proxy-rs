@@ -632,11 +632,14 @@ pub struct TeamLock {
     pub caps: [TeamCaps; crate::tffa::TOTAL_MATCH_SLOTS],
     pub pending: bool,
     pub saw_reconnect: bool,
-    /// Server time (ms) at which the grace window opened.
-    pub grace_start: i32,
-    /// Whether the grace window is counting down this round.
-    pub grace_running: bool,
-    /// Instances that existed at the round start and may still lock this round.
+    /// Per-instance grace start (`svs.time`, ms); `0` once the instance has
+    /// locked or been cancelled. Each match times its own window from its own
+    /// start (the round-start burst for an existing match, the match's
+    /// creation for one opened later, D-004/D-005).
+    pub grace_start: [i32; crate::tffa::TOTAL_MATCH_SLOTS],
+    /// Instances the current round has armed (they may still lock or have
+    /// already locked/been cancelled). A match created later is armed on the
+    /// frame it appears.
     pub armed: [bool; crate::tffa::TOTAL_MATCH_SLOTS],
     /// Instances in which a player joined during the grace window: they stay
     /// unlocked for the whole round.
@@ -649,8 +652,7 @@ impl Default for TeamLock {
             caps: [TeamCaps { red: -1, blue: -1 }; crate::tffa::TOTAL_MATCH_SLOTS],
             pending: true,
             saw_reconnect: false,
-            grace_start: 0,
-            grace_running: false,
+            grace_start: [0; crate::tffa::TOTAL_MATCH_SLOTS],
             armed: [false; crate::tffa::TOTAL_MATCH_SLOTS],
             joined: [false; crate::tffa::TOTAL_MATCH_SLOTS],
         }
@@ -690,12 +692,25 @@ pub struct TffaMatch {
     pub blue: i32,
     /// This match's own fraglimit (`0` = no fraglimit). Seeded from the
     /// server's `fraglimit` when the match is created, then changed only by an
-    /// in-instance `rcon fraglimit` or a passed `callvote fraglimit` (D-032).
+    /// in-instance `rcon fraglimit`, a passed `callvote fraglimit`, or
+    /// `proxy_sv_teamSizeRules` (D-005 per-instance rules); `base_frag_limit`
+    /// keeps the creation default.
     pub frag_limit: i32,
     /// This match's own time limit in minutes (`0` = no expiry; the clock still
     /// runs for the HUD), seeded from the server's `timelimit` at creation
     /// (D-032).
     pub time_limit: i32,
+    /// The match's limits at creation (the server's `fraglimit`/`timelimit`
+    /// then). `proxy_sv_teamSizeRules` restores these when its roster no longer
+    /// matches any rule (D-005).
+    pub base_frag_limit: i32,
+    pub base_time_limit: i32,
+    /// The `proxy_sv_teamSizeRules` rule currently applied to this match
+    /// (`None` = no rule; the match plays its own limits). D-005 applies rules
+    /// per instance now, so the last applied rule is remembered to avoid
+    /// re-writing it every frame (and to leave an in-match rcon/vote choice
+    /// alone while the roster size does not change).
+    pub team_rule: Option<crate::rules::Rule>,
     /// `level.time` when the match's own clock started — the first frame it had
     /// a **playing** client (connected, not spectator) — `0` while it has never
     /// been played. The clock runs whether or not a time limit is set: it is

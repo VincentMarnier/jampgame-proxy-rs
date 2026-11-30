@@ -281,6 +281,29 @@ server-side and in the demo (`pm_type 7` for the last 3 s, final `scores`
 present). *(Amended 2026-11-25: the end-of-game client link block is removed;
 see §10.)*
 
+> **D-032/D-033 note (2026-11-30).** The recorder mirrors the **global**
+> configstrings plus its per-instance `CS_PLAYERS`/`CS_SCORES`/duel HUD and,
+> since this revision, the per-viewer **`CS_LEVEL_START_TIME`,
+> `CS_SERVERINFO` (`timelimit`/`fraglimit`) and `CS_INTERMISSION`** of a TFFA
+> match. Each `tffa<N>` stream therefore carries the match's own elapsed timer,
+> limits and intermission flag; playback shows the match's timer/announcers
+> rather than the map's. Values are refreshed each tick through the same
+> `queue_configstring` dedupe used for the scores, and at gamestate build from
+> `tffa_instance_time` (the live `push_client_time` source). The intermission
+> board still renders from the recorded subject's
+> `ps.pm_type = PM_INTERMISSION` and the per-instance `scores` probe. A
+> per-match intermission (D-033) does not call the global `BeginIntermission`,
+> so it is recorded inline (board + local restart) and the 3 s global tail does
+> not apply to it.
+>
+> **RUNTIME (2026-11-30, `tools/runtime/a12_demo_instance_time.sh`).** Two
+> synthetic clients on `mp/ctf1` (`g_gametype 6`, parallel TFFA): main set to
+> `timelimit 13`/`fraglimit 31`, created match 1 to `7`/`42` by in-instance
+> rcon. The flushed `tffa1` demo carried `CS_LEVEL_START_TIME 5650` and ended
+> `CS_SERVERINFO` at `timelimit 13`/`fraglimit 31`; `tffa2` carried `4150` and
+> `7`/`42`. Neither stream adopted the other match's values or the map's
+> `0/0`; `CS_INTERMISSION` was `0` while playing.
+
 ## 6. Phase 6 validation and release gate
 
 Phase 6 changed no feature behaviour. The temporary Phase 2 no-players switch

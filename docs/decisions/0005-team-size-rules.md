@@ -1,5 +1,12 @@
 # D-005 — Per-team-size game rules (`proxy_sv_teamSizeRules`)
 
+> **D-032/D-033 note (2026-11-30).** In parallel-TFFA mode this feature no
+> longer writes the **global** `timelimit`/`fraglimit` cvars: each active match
+> follows the rule selected from **its own** roster and the values live in the
+> match (`TffaMatch::time_limit`/`frag_limit`), so different instances can play
+> different limits. The global map `timelimit` is left to the administrator and
+> remains the map ceiling. See D-005.6.
+
 Date: 2026-09-11. Status: accepted (user directive). Evidence: SDK
 `g_main.c:316-321` (cvar registration of `fraglimit`/`timelimit`/
 `capturelimit`), `g_main.c:2801-2895` (win conditions), `g_main.c:3566-3715`
@@ -85,7 +92,8 @@ for `< GT_SIEGE`, `capturelimit` for `>= GT_CTF`).
 
 ### D-005.5 — Parallel TFFA: one rule when every populated match agrees
 
-*Status: landed (user directive, 2026-10-26).*
+*Status: superseded by D-005.6 (the shared-cvar limitation it works around no
+longer applies). Kept as the record of the pre-D-032 decision.*
 
 While `proxy_parallel_tffas_enable` runs parallel matches on the same GT_TEAM
 map, the three limits are still one set of server-wide cvars, so only one rule
@@ -110,6 +118,57 @@ from the instances.
 `decide` (whole-server) is unchanged for TFFA-off; `decide_matches` is the
 parallel-mode decision and is unit-tested without the engine.
 
+### D-005.6 — Parallel TFFA: rule per match (revision, 2026-11-30)
+
+*Status: accepted (user directive). Applies to parallel-TFFA mode only;
+whole-server mode (instancing off, or a gametype that is not `GT_TEAM`) keeps
+D-005.1–D-005.4 exactly as they were.*
+
+D-032 made `timelimit`/`fraglimit` per match. The rules follow: every active
+match is reconciled against **its own** playing-client roster
+(`tffa::match_team_counts`), not against a server-wide agreement:
+
+- a match with no playing clients (`0 vs 0`, an empty main, or a match left
+  spectating only) is skipped;
+- an uneven populated match keeps whatever rule (or in-match `rcon`/`callvote`
+  choice) is already in force, like the uneven whole-server roster;
+- a populated `N vs N` match selects the rule for `N` with the same downward
+  fallback as D-005.3 and writes it to `TffaMatch::time_limit`/`frag_limit`;
+- dropping below every defined size restores that match's **creation**
+  defaults (`base_time_limit`/`base_frag_limit`, seeded from the server in
+  D-032), not a per-server captured base;
+- `capturelimit` is not applied in TFFA mode (`GT_TEAM` has no capture limit).
+
+The last rule applied to a match is remembered in `TffaMatch::team_rule`; the
+reconciler only writes when that rule changes, so the per-frame roster wobble
+does not overwrite an in-match `rcon timelimit`/`fraglimit` or a passed
+`callvote` while the size stays the same. After a change,
+`tffa::on_rule_limits_changed(id, size)` tells that match's players and
+watchers what the new limits are (`^3TFFA N: size rules updated (N vs N) -
+timelimit X, fraglimit Y.`, or `size rules cleared` when no rule applies) and
+re-pushes the per-viewer timer/limits (`CS_LEVEL_START_TIME`,
+`CS_SERVERINFO`). The line uses the same "unlimited" wording as the in-match
+`rcon timelimit`/`fraglimit` reply.
+
+Nothing global is written in TFFA mode: the administrator's own
+`timelimit`/`fraglimit` cvars (and `timelimit_expired`'s map ceiling, D-032)
+stay untouched, and a rule can no longer end the whole map. New matches still
+seed their per-match limits from those global cvars when created; the per-match
+reconciler then follows each roster from the next frame. Main is a match like
+any other and follows its own roster.
+
+**Runtime observation (ad-hoc, 2026-11-30).** Six synthetic clients with
+`proxy_sv_teamSizeRules "1:5:50:0,2:9:90:0"`: main at 1 vs 1 and a created
+match at 1 vs 1 both read `tl 5m, fl 50` through their own in-match `rcon`
+query; after the created match reached 2 vs 2 it read `tl 9m, fl 90` while main
+stayed `5m/50`. The map's global limits remained `0/0`, so nothing global was
+written. Main received `^3TFFA 0: size rules updated (1 vs 1) - timelimit
+5, fraglimit 50.^7`, and the created match received the same line for its own
+1 vs 1 and then `^3TFFA 1: size rules updated (2 vs 2) - timelimit 9, fraglimit
+90.^7`; the server log showed exactly those three rule changes, no repeats. (The
+query prints `matches[slot].time_limit/frag_limit`; the `decide_match` unit
+test covers the same rule table, and `rule_change_message` its wording.)
+
 ## Consequences
 
 - New proxy cvar `proxy_sv_teamSizeRules` (default empty, so the feature is a
@@ -122,7 +181,7 @@ parallel-mode decision and is unit-tested without the engine.
   (`ProxyState::base_limits`) and restores them when the roster drops below every
   rule, so it does not leave a stale rule value in place. A value it set stays
   until the roster resolves to a different rule, a restore, or an admin change.
-- In parallel TFFA the reconciler reads the per-match rosters instead of the
-  whole-server count (D-005.5): a rule applies only when every populated match
-  is the same `N vs N`, so two 2 vs 2 matches use the `2` rule and mixed sizes
-  keep the previous one.
+- In parallel TFFA the reconciler writes each **match's own** limits from that
+  match's roster (D-005.6), so different instances can follow different size
+  rules and nothing global is mutated. Mixed/uneven matches keep their previous
+  rule.

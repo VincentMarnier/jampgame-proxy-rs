@@ -42,8 +42,8 @@ Project website: <https://vincentmarnier.github.io/jampgame-proxy-rs/>.
 | `proxy_sv_enableEndGameStats`         | 1       | print the personal/global/best-player stats tables at the end of a game                         |
 | `proxy_sv_antiHpTeller`               | 0       | prevents HP tellers usage                                                                       |
 | `proxy_sv_minJumpTime`                | 0       | minimum time (in ms) a player should be allowed to jump (anti low-jump scripting)               |
-| `proxy_sv_lockTeamsAfterXSecs`        | 0       | grace delay in seconds (`0` = off) before a TDM/CTF round's teams lock: teams stay open for that long; a join in an instance cancels its lock for the round, otherwise the even roster is capped at its size; with parallel TFFA every instance is handled per its own roster (see [Team lock](#team-lock)) |
-| `proxy_sv_teamSizeRules`              | (empty) | per-team-size `timelimit`/`fraglimit`/`capturelimit` override, reconciled as the roster changes, independent of `proxy_sv_lockTeamsAfterXSecs` (see below); with parallel TFFA it uses the per-match sizes and applies one rule only when every populated match agrees |
+| `proxy_sv_lockTeamsAfterXSecs`        | 0       | grace delay in seconds (`0` = off) before a TDM/CTF round's teams lock: teams stay open for that long; a join in an instance cancels its lock for the round, otherwise the even roster is capped at its size; with parallel TFFA every instance runs its own window (see [Team lock](#team-lock)) |
+| `proxy_sv_teamSizeRules`              | (empty) | per-team-size `timelimit`/`fraglimit`/`capturelimit` override, reconciled as the roster changes, independent of `proxy_sv_lockTeamsAfterXSecs` (see below); with parallel TFFA each match follows the rule for its own size (see [Per-team-size rules](#per-team-size-rules)) |
 | `proxy_parallel_tffas_enable`         | 0       | run parallel self-organized TFFA matches on one GT_TEAM map (`tffa_create`/`tffa_join`/`tffa_list`); damage/scoreboard/visibility/sounds-and-effects/team chat isolated per match, global chat stays server-wide (see below); the pre-rename `proxy_tffa_enable` still works as an alias |
 | `proxy_parallel_tffas_maxMatches`     | 8       | maximum parallel TFFA matches (alias `proxy_tffa_maxMatches`) |
 | `proxy_parallel_tffas_maxGroupSize`   | 12      | maximum players per TFFA match, both teams combined (alias `proxy_tffa_maxGroupSize`) |
@@ -956,13 +956,13 @@ open for the same team. A join to a full, locked team is refused with a message
 `0` disables the feature entirely. This cvar replaces the former
 `proxy_sv_lockTeams` minimum-team-size setting; old configs need the new name.
 
-With `proxy_parallel_tffas_enable 1` the lock runs **per instance**: only the
-matches that existed at the round start are eligible, each is snapshotted against its own
-roster, and a join in one match cancels only that match's lock; a join is
-checked against the caps of the match the player belongs to. A match created
-after the round started has no round-start roster and stays unlocked until the
-next round (a `map_restart` keeps the matches, so they are eligible again then).
-Without parallel TFFA the whole server is the one (main) instance.
+With `proxy_parallel_tffas_enable 1` the lock runs **per instance**: each match
+times its own window from its own start, is snapshotted against its own roster,
+and a join in one match cancels only that match's lock; a join is checked
+against the caps of the match the player belongs to. A match created after the
+round started starts its own window when it is created, instead of waiting for
+the next round. Without parallel TFFA the whole server is the one (main)
+instance.
 
 ### Per-team-size rules
 
@@ -985,12 +985,21 @@ below the smallest rule restores the server limits); they are only rewritten
 when the effective decision actually changes. This works whether or not
 `proxy_sv_lockTeamsAfterXSecs` is enabled.
 
-With parallel TFFA matches, the rule follows the matches being played rather
-than the sum of all players: empty/spectator-only matches are ignored, and a
-rule applies only when every populated match is the same `N vs N` (two 2 vs 2
-matches use the `2` rule, not the `4` one). If the matches differ in size, or a
-populated match is itself uneven, the limits keep their previous rule until the
-sizes agree again.
+With parallel TFFA matches, the rule follows each match's own roster: a
+populated `N vs N` match applies the rule for `N` to **that match's**
+`timelimit`/`fraglimit`, so two 2 vs 2 matches and a 3 vs 3 match can each run
+with their own limits. Empty/spectator-only matches are skipped, and an uneven
+match keeps its current rule. The rule is written only when it changes, so an
+in-match `rcon`/`callvote` choice survives while the roster size stays the same;
+when it does change, the match's players and watchers get a printed line with
+the new limits (e.g. `TFFA 1: size rules updated (2 vs 2) - timelimit 9,
+fraglimit 90.`; `size rules cleared` when no rule applies);
+dropping below every defined size restores that match's limits from its
+creation. `capturelimit` does not apply to `GT_TEAM`. Nothing global is written
+while instancing is on, so the administrator's `timelimit` stays the map
+ceiling (D-032) and a rule no longer ends the whole map. With instancing off,
+or a gametype other than `GT_TEAM`, the original whole-server behaviour above
+applies.
 
 ### Parallel TFFA matches
 
@@ -1080,13 +1089,13 @@ reconnects into the match and team they were in (with its doors and triggers
 rebuilt) and the scores start from zero. A full map change starts everyone in
 the main game.
 `proxy_sv_lockTeamsAfterXSecs` works per match while TFFA is on: each instance
-is evaluated against its own roster and a join cancels only its own lock (see
-[Team lock](#team-lock)).
+runs its own window from its own start, is evaluated against its own roster and
+a join cancels only its own lock (see [Team lock](#team-lock)).
 `proxy_sv_teamSizeRules`
-keeps working: each match's own team size is used, and a rule applies when all
-matches being played have the same size (see [Per-team-size rules](#per-team-size-rules));
-it seeds a new match's limits (and the global map ceiling), not the limits of
-matches already running — use the in-match rcon or vote for those.
+follows each match's own team size: a rule for `N` applies to every populated
+`N vs N` match separately, so different instances can run different limits (see
+[Per-team-size rules](#per-team-size-rules)); it no longer writes the global
+limits, so it does not change the map ceiling.
 HUD team scores stay
 global (per-match HUD would need a client mod). Setting
 `proxy_parallel_tffas_enable` back to `0` closes every created match: its players are moved to spectator
@@ -1205,9 +1214,12 @@ files.
 
 Each file carries the instance's own players, entities, configstrings and the
 game's own TAB scoreboard (stock 14-int layout), plus broadcast chat only
-(never team chat, private `tell` or per-client `print`). At the end of a game
-the recorder keeps the intermission for a few seconds so the final scores are
-in the demo, then closes the files.
+(never team chat, private `tell` or per-client `print`). A TFFA match's stream
+also carries its own timer and limits (`CS_LEVEL_START_TIME`, the match's
+`timelimit`/`fraglimit` in `CS_SERVERINFO`, and `CS_INTERMISSION`), so playback
+shows the instance's clock and announcers rather than the map's. At the end of a
+game the recorder keeps the intermission for a few seconds so the final scores
+are in the demo, then closes the files.
 
 #### Demo cvars
 

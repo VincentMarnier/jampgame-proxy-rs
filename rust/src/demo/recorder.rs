@@ -41,17 +41,18 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::engine::{self, cvar_slots, vars};
 use crate::sdk::{
-    CS_CLIENT_DUELHEALTHS, CS_CLIENT_DUELISTS, CS_PLAYERS, CS_PRIMED, CS_SCORES1, CS_SCORES2,
-    CS_SERVERINFO, CS_SYSTEMINFO, MAX_CLIENTS, MAX_CONFIGSTRINGS, MAX_GENTITIES,
-    MAX_MAP_AREA_BYTES, MAX_MSGLEN, MAX_SNAPSHOT_ENTITIES, OFFSET_CLIENT_GENTITY,
-    OFFSET_CLIENT_STATE, OFFSET_GCLIENT_SESS, OFFSET_GENTITY_S, OFFSET_PS_CLIENT_NUM,
-    OFFSET_PS_COMMAND_TIME, OFFSET_PS_M_I_VEHICLE_NUM, OFFSET_PS_ORIGIN, OFFSET_PS_PM_FLAGS,
-    OFFSET_PS_VIEWHEIGHT, OFFSET_SESS_SESSION_TEAM, OFFSET_SNAPSHOT_ENUMS_COUNT,
-    OFFSET_SNAPSHOT_ENUMS_LIST, OFFSET_SV_CHECKSUM_FEED, OFFSET_SV_CONFIGSTRINGS,
-    OFFSET_SV_ENTITY_BASELINE, OFFSET_SV_ENTITY_SNAPSHOT_COUNTER, OFFSET_SV_SNAPSHOT_COUNTER,
-    OFFSET_SV_STATE, OFFSET_SV_SV_ENTITIES, OFFSET_SVS_CLIENTS, OFFSET_SVS_SNAPFLAG_SERVER_BIT,
-    OFFSET_SVS_TIME, PACKET_BACKUP, PACKET_MASK, PMF_FOLLOW, SIZEOF_CLIENT_SNAPSHOT_T,
-    SIZEOF_CLIENT_T, SIZEOF_PLAYER_STATE, SIZEOF_SV_ENTITY_T, SS_GAME, TEAM_SPECTATOR,
+    CS_CLIENT_DUELHEALTHS, CS_CLIENT_DUELISTS, CS_INTERMISSION, CS_LEVEL_START_TIME, CS_PLAYERS,
+    CS_PRIMED, CS_SCORES1, CS_SCORES2, CS_SERVERINFO, CS_SYSTEMINFO, MAX_CLIENTS,
+    MAX_CONFIGSTRINGS, MAX_GENTITIES, MAX_MAP_AREA_BYTES, MAX_MSGLEN, MAX_SNAPSHOT_ENTITIES,
+    OFFSET_CLIENT_GENTITY, OFFSET_CLIENT_STATE, OFFSET_GCLIENT_SESS, OFFSET_GENTITY_S,
+    OFFSET_PS_CLIENT_NUM, OFFSET_PS_COMMAND_TIME, OFFSET_PS_M_I_VEHICLE_NUM, OFFSET_PS_ORIGIN,
+    OFFSET_PS_PM_FLAGS, OFFSET_PS_VIEWHEIGHT, OFFSET_SESS_SESSION_TEAM,
+    OFFSET_SNAPSHOT_ENUMS_COUNT, OFFSET_SNAPSHOT_ENUMS_LIST, OFFSET_SV_CHECKSUM_FEED,
+    OFFSET_SV_CONFIGSTRINGS, OFFSET_SV_ENTITY_BASELINE, OFFSET_SV_ENTITY_SNAPSHOT_COUNTER,
+    OFFSET_SV_SNAPSHOT_COUNTER, OFFSET_SV_STATE, OFFSET_SV_SV_ENTITIES, OFFSET_SVS_CLIENTS,
+    OFFSET_SVS_SNAPFLAG_SERVER_BIT, OFFSET_SVS_TIME, PACKET_BACKUP, PACKET_MASK, PMF_FOLLOW,
+    SIZEOF_CLIENT_SNAPSHOT_T, SIZEOF_CLIENT_T, SIZEOF_PLAYER_STATE, SIZEOF_SV_ENTITY_T, SS_GAME,
+    TEAM_SPECTATOR,
 };
 use crate::state::{self, CVAR_DEMO_DIR, CVAR_DEMO_ENABLE, InstanceMode};
 
@@ -739,29 +740,53 @@ fn cs_players_value(
 ///
 /// Instance values come from the same per-viewer functions the live path uses:
 /// `CS_PLAYERS` through the TFFA/duel rewrite, `CS_SCORES1/2` from the match or
-/// court table, and the duel HUD from the court. `base` is the engine's global
-/// value (which the per-viewer code overrides).
+/// court table, the duel HUD from the court, and a TFFA match's own timer/limits
+/// (`CS_LEVEL_START_TIME`, `CS_SERVERINFO`, `CS_INTERMISSION`, D-032/D-033).
+/// `base` is the engine's global value (which the per-viewer code overrides).
 fn instance_configstring(
     instance: DemoInstance,
     matches: &[u8; MAX_CLIENTS],
     index: usize,
     base: &[u8],
 ) -> Vec<u8> {
-    if index as i32 == CS_SERVERINFO {
-        return crate::userinfo::without_key(base, b"taystJKinfo");
+    let index32 = index as i32;
+    if index32 == CS_SERVERINFO {
+        let base = crate::userinfo::without_key(base, b"taystJKinfo");
+        // The stock client reads the match's `timelimit`/`fraglimit` from
+        // here (its announcers and the limit display), so the recording must
+        // carry the match's values rather than the map's.
+        if let DemoInstance::Tffa(id) = instance {
+            if let Some((_, time_limit, frag_limit, _)) = tffa_instance_time(id) {
+                return crate::tffa::match_serverinfo(&base, time_limit, frag_limit);
+            }
+        }
+        return base;
     }
     // Non-instanced: the engine's own values (the match table may be stale
     // after instancing was switched off).
     if instance == DemoInstance::Main {
         return base.to_vec();
     }
-    let index32 = index as i32;
     if (CS_PLAYERS..CS_PLAYERS + MAX_CLIENTS as i32).contains(&index32) {
         return cs_players_value(base, (index32 - CS_PLAYERS) as usize, matches, instance);
     }
     match instance {
         DemoInstance::Main => base.to_vec(),
-        DemoInstance::Tffa(_) | DemoInstance::Duel(_) => {
+        DemoInstance::Tffa(id) => {
+            if let Some((started_at, _, _, intermission)) = tffa_instance_time(id) {
+                if index32 == CS_LEVEL_START_TIME {
+                    let start =
+                        crate::tffa::client_time_base(started_at, crate::tffa::level_time());
+                    return start.to_string().into_bytes();
+                }
+                if index32 == CS_INTERMISSION {
+                    return if intermission {
+                        b"1".to_vec()
+                    } else {
+                        b"0".to_vec()
+                    };
+                }
+            }
             if let Some((red, blue)) = instance_scores(instance) {
                 if index32 == CS_SCORES1 {
                     return red.to_string().into_bytes();
@@ -770,21 +795,50 @@ fn instance_configstring(
                     return blue.to_string().into_bytes();
                 }
             }
-            if let DemoInstance::Duel(court) = instance {
-                if let Some((_, duelists, healths)) = crate::duel::court_hud(court as usize) {
-                    if index32 == CS_CLIENT_DUELISTS {
-                        return duelists.into_bytes();
-                    }
-                    if index32 == CS_CLIENT_DUELHEALTHS {
-                        if let Some(healths) = healths {
-                            return healths.into_bytes();
-                        }
+            base.to_vec()
+        }
+        DemoInstance::Duel(court) => {
+            if let Some((red, blue)) = instance_scores(instance) {
+                if index32 == CS_SCORES1 {
+                    return red.to_string().into_bytes();
+                }
+                if index32 == CS_SCORES2 {
+                    return blue.to_string().into_bytes();
+                }
+            }
+            if let Some((_, duelists, healths)) = crate::duel::court_hud(court as usize) {
+                if index32 == CS_CLIENT_DUELISTS {
+                    return duelists.into_bytes();
+                }
+                if index32 == CS_CLIENT_DUELHEALTHS {
+                    if let Some(healths) = healths {
+                        return healths.into_bytes();
                     }
                 }
             }
             base.to_vec()
         }
     }
+}
+
+/// A TFFA match's per-viewer clock values: `(started_at, timelimit, fraglimit,
+/// intermission)`. `None` when the slot holds no active match (a recorder can
+/// outlive the table for one tick). Mirrors `tffa::push_client_time`.
+fn tffa_instance_time(id: u8) -> Option<(i32, i32, i32, bool)> {
+    state::with_state(|s| {
+        s.tffa
+            .matches
+            .get(id as usize)
+            .filter(|m| m.active)
+            .map(|m| {
+                (
+                    m.started_at,
+                    m.time_limit,
+                    m.frag_limit,
+                    m.in_intermission() || s.tffa.intermission,
+                )
+            })
+    })
 }
 
 /// Per-instance `CS_SCORES1/2` pair (TFFA match tally or duel court frags).
@@ -826,6 +880,37 @@ fn sync_instance_configstrings(active: &mut Active, matches: &[u8; MAX_CLIENTS])
             queue_configstring(active, CS_CLIENT_DUELISTS as usize, duelists.into_bytes());
             if let Some(healths) = healths {
                 queue_configstring(active, CS_CLIENT_DUELHEALTHS as usize, healths.into_bytes());
+            }
+        }
+    }
+    // A TFFA match's own clock/limits/intermission (D-032/D-033): push them
+    // when they change so playback shows the match's timer and limits, not the
+    // map's. The source is the same per-viewer state the live client gets.
+    if let DemoInstance::Tffa(id) = active.instance {
+        if let Some((started_at, time_limit, frag_limit, intermission)) = tffa_instance_time(id) {
+            let start = crate::tffa::client_time_base(started_at, crate::tffa::level_time());
+            queue_configstring(
+                active,
+                CS_LEVEL_START_TIME as usize,
+                start.to_string().into_bytes(),
+            );
+            queue_configstring(
+                active,
+                CS_INTERMISSION as usize,
+                if intermission {
+                    b"1".to_vec()
+                } else {
+                    b"0".to_vec()
+                },
+            );
+            let base = read_configstring(CS_SERVERINFO as usize);
+            if !base.is_empty() {
+                let base = crate::userinfo::without_key(&base, b"taystJKinfo");
+                queue_configstring(
+                    active,
+                    CS_SERVERINFO as usize,
+                    crate::tffa::match_serverinfo(&base, time_limit, frag_limit),
+                );
             }
         }
     }

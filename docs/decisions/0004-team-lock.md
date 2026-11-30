@@ -144,6 +144,35 @@ cancellation rules are unit-tested (`grace_due`, `snapshot_match_caps`); the
 timing source is `svs.time` from `GAME_RUN_FRAME` (`sv_main.cpp:911`), the same
 value every round-start frame receives.
 
+### D-004.7 — Per-instance grace timing (revision, 2026-11-30)
+
+*Status: accepted (user directive). Replaces D-004.6's single `grace_start`.*
+
+Every instance now times its **own** window from its own start instead of
+sharing the round-start timestamp:
+
+- `TeamLock::grace_start` is one `svs.time` value per TFFA match slot (index =
+  match id, `0` = main) and `TeamLock::grace_running` is gone. A start of `0`
+  means "not counting down" (already locked, cancelled, or not armed).
+- The round-start burst arms the instances that exist then with the round-start
+  time, exactly as before.
+- A match created **after** the round start (`tffa_create`) is armed on its
+  first frame as an active match, with its own creation time, instead of
+  staying unlocked until the next round. If no join arrives before its own
+  delay expires, it locks its own even roster; a join in it cancels only it.
+- `lock_after_grace` walks the armed instances and locks each one when **its
+  own** `grace_start + delay` has passed. One instance reaching its deadline
+  does not affect another's still-running window.
+- Promotion (`promote_match`) carries the promoted slot's `grace_start` into
+  main along with its caps/armed/joined flags; `clear_match` resets it.
+- Turning the cvar to `0` mid-round still drops every cap and every window.
+  Re-enabling it later arms the currently active instances from that moment.
+
+The enforcement (`SetTeam`, even-roster caps, reservations) is unchanged. As
+before, a created match's first team join cancels its lock (the same rule as any
+join during a window), so the lock mainly captures rosters that reconnect onto
+their teams at a round start without a `SetTeam` call.
+
 ## Consequences
 
 - New hook in `GAME_HOOKS` (now 6 entries) and a new proxy cvar

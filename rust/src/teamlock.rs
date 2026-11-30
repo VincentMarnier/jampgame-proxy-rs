@@ -15,13 +15,12 @@
 //! one.
 //!
 //! The lock is **per instance**. With parallel TFFA matches
-//! (`proxy_parallel_tffas_enable`), every match that existed at the round
-//! start is snapshotted against its own roster, and a join is refused against
-//! the caps of the match the joining player belongs to. A join in one match cancels only
-//! that match's lock. With TFFA off the whole server is the one (main) instance.
-//! A match created after the round started has no round-start roster and stays
-//! unlocked until the next round (a `map_restart` keeps the matches, so their
-//! rosters are eligible again then).
+//! (`proxy_parallel_tffas_enable`), every match times its own grace window from
+//! its own start and is snapshotted against its own roster, and a join is
+//! refused against the caps of the match the joining player belongs to. A join
+//! in one match cancels only that match's lock. With TFFA off the whole server
+//! is the one (main) instance. A match created after the round started arms its
+//! own window when it appears; it no longer waits for the next round (D-004.7).
 //!
 //! The round start is the reconnect burst the engine issues when a map loads or
 //! is restarted (`SV_InitGameProgs`/`SV_RestartGameProgs`): every retained
@@ -84,6 +83,10 @@ pub fn snapshot_caps(red: i32, blue: i32) -> (i32, i32) {
 /// main). Only instances that were armed at the round start and had no join
 /// during the grace window are snapshotted; each uses its own roster. Pure so
 /// the per-instance rule is unit-tested without the engine.
+///
+/// The production path now locks each instance when **its own** window expires
+/// (D-005 per-instance times); this all-at-once helper is kept for its tests.
+#[allow(dead_code)]
 pub fn snapshot_match_caps(
     counts: &[(i32, i32); tffa::TOTAL_MATCH_SLOTS],
     armed: &[bool; tffa::TOTAL_MATCH_SLOTS],
@@ -135,17 +138,20 @@ pub fn on_run_frame() {
     if ready {
         start_grace();
     }
+    // A match created after the round start gets its own grace window, timed
+    // from its own instance start (D-005).
+    arm_new_matches();
     lock_after_grace();
 }
 
-/// Open this round's grace window. Only the instances that exist now are armed:
-/// a TFFA match created later in the round has no round-start roster and stays
-/// unlocked until the next round, as before.
+/// Open the round's grace window for the instances that exist now (the
+/// round-start burst), and arm each with its own start time.
 fn start_grace() {
     let gt = unsafe { syscall::cvar_variable_integer_value(c"g_gametype") };
     let delay = delay_secs();
     let tffa_on = tffa::enabled();
     let supported = gt == GT_TEAM || gt == GT_CTF;
+    let now = state::with_state(|s| s.svs_time);
     let armed: [bool; tffa::TOTAL_MATCH_SLOTS] = state::with_state(|s| {
         let armed = if supported && delay > 0 {
             core::array::from_fn(|id| {
@@ -161,10 +167,9 @@ fn start_grace() {
         s.team_lock.caps = [TeamCaps::default(); tffa::TOTAL_MATCH_SLOTS];
         s.team_lock.joined = [false; tffa::TOTAL_MATCH_SLOTS];
         s.team_lock.armed = armed;
+        s.team_lock.grace_start = core::array::from_fn(|id| if armed[id] { now } else { 0 });
         s.team_lock.pending = false;
         s.team_lock.saw_reconnect = false;
-        s.team_lock.grace_start = s.svs_time;
-        s.team_lock.grace_running = supported && delay > 0;
         armed
     });
     eprintln!(
@@ -173,22 +178,50 @@ fn start_grace() {
     );
 }
 
-/// Lock every armed instance whose grace window passed without a join.
-fn lock_after_grace() {
-    if !state::with_state(|s| s.team_lock.grace_running) {
+/// Arm a match that appeared after the round start (or after the previous
+/// match in its slot closed): its own grace window starts now, from its own
+/// instance time, instead of waiting for the next map/round (D-004/D-005).
+fn arm_new_matches() {
+    if !feature_enabled() || !gametype_supported() {
         return;
     }
+    let tffa_on = tffa::enabled();
+    let mut newly: Vec<u8> = Vec::new();
+    state::with_state(|s| {
+        let now = s.svs_time;
+        for id in 0..tffa::TOTAL_MATCH_SLOTS {
+            let active = if tffa_on {
+                s.tffa.matches[id].active
+            } else {
+                id == tffa::MAIN_MATCH as usize
+            };
+            // `armed` also stays true after locking/cancelling: a processed
+            // instance must not be re-armed within the same round.
+            if active && !s.team_lock.armed[id] {
+                s.team_lock.armed[id] = true;
+                s.team_lock.joined[id] = false;
+                s.team_lock.caps[id] = TeamCaps::default();
+                s.team_lock.grace_start[id] = now;
+                newly.push(id as u8);
+            }
+        }
+    });
+    for id in newly {
+        eprintln!("----- proxy-rs: teamlock arm match={id} from its own start");
+    }
+}
+
+/// Lock every armed instance whose own grace window passed without a join.
+fn lock_after_grace() {
     let delay = delay_secs();
     if delay <= 0 {
-        // Turned off mid-round: drop any caps and stop waiting.
+        // Turned off mid-round: drop any caps/grace and stop.
         state::with_state(|s| {
             s.team_lock.caps = [TeamCaps::default(); tffa::TOTAL_MATCH_SLOTS];
-            s.team_lock.grace_running = false;
+            s.team_lock.grace_start = [0; tffa::TOTAL_MATCH_SLOTS];
+            s.team_lock.armed = [false; tffa::TOTAL_MATCH_SLOTS];
+            s.team_lock.joined = [false; tffa::TOTAL_MATCH_SLOTS];
         });
-        return;
-    }
-    let (now, start) = state::with_state(|s| (s.svs_time, s.team_lock.grace_start));
-    if !grace_due(now, start, delay) {
         return;
     }
     let tffa_on = tffa::enabled();
@@ -199,28 +232,31 @@ fn lock_after_grace() {
         counts[tffa::MAIN_MATCH as usize] = (team_count(TEAM_RED), team_count(TEAM_BLUE));
         counts
     };
-    let (armed, joined) = state::with_state(|s| (s.team_lock.armed, s.team_lock.joined));
-    let caps = snapshot_match_caps(&counts, &armed, &joined);
-    let summary = describe_caps(&caps);
-    eprintln!("----- proxy-rs: teamlock lock delay={delay}s tffa={tffa_on} -> {summary}");
+    let mut locked: Vec<(u8, i32, i32, i32, i32)> = Vec::new();
     state::with_state(|s| {
-        s.team_lock.caps = caps;
-        s.team_lock.grace_running = false;
+        let now = s.svs_time;
+        for id in 0..tffa::TOTAL_MATCH_SLOTS {
+            let start = s.team_lock.grace_start[id];
+            if start == 0 || s.team_lock.joined[id] {
+                continue;
+            }
+            if !grace_due(now, start, delay) {
+                continue;
+            }
+            let (red, blue) = counts[id];
+            let (red_max, blue_max) = snapshot_caps(red, blue);
+            s.team_lock.caps[id] = TeamCaps {
+                red: red_max,
+                blue: blue_max,
+            };
+            s.team_lock.grace_start[id] = 0;
+            locked.push((id as u8, red, blue, red_max, blue_max));
+        }
     });
-}
-
-/// Diagnostic rendering of a cap table (once per round, so it may allocate).
-fn describe_caps(caps: &[TeamCaps; tffa::TOTAL_MATCH_SLOTS]) -> String {
-    let locked: Vec<String> = caps
-        .iter()
-        .enumerate()
-        .filter(|(_, caps)| caps.red >= 0 || caps.blue >= 0)
-        .map(|(id, caps)| format!("{} {} vs {}", instance_name(id), caps.red, caps.blue))
-        .collect();
-    if locked.is_empty() {
-        "no lock".to_owned()
-    } else {
-        locked.join(", ")
+    for (id, red, blue, red_max, blue_max) in locked {
+        eprintln!(
+            "----- proxy-rs: teamlock lock match={id} delay={delay}s tffa={tffa_on} {red} vs {blue} -> {red_max} vs {blue_max}"
+        );
     }
 }
 
@@ -311,6 +347,9 @@ pub fn clear_match(id: u8) {
         if let Some(caps) = s.team_lock.caps.get_mut(id) {
             *caps = TeamCaps::default();
         }
+        if let Some(start) = s.team_lock.grace_start.get_mut(id) {
+            *start = 0;
+        }
         if let Some(armed) = s.team_lock.armed.get_mut(id) {
             *armed = false;
         }
@@ -334,9 +373,11 @@ pub fn promote_match(id: u8) {
         s.team_lock.caps[main] = s.team_lock.caps[id];
         s.team_lock.armed[main] = s.team_lock.armed[id];
         s.team_lock.joined[main] = s.team_lock.joined[id];
+        s.team_lock.grace_start[main] = s.team_lock.grace_start[id];
         s.team_lock.caps[id] = TeamCaps::default();
         s.team_lock.armed[id] = false;
         s.team_lock.joined[id] = false;
+        s.team_lock.grace_start[id] = 0;
     });
 }
 
@@ -360,13 +401,14 @@ fn client_team(ent: usize) -> Option<i32> {
 fn cancel_grace(match_id: u8) {
     let id = match_id as usize;
     let cancelled = state::with_state(|s| {
-        if !s.team_lock.grace_running || id >= tffa::TOTAL_MATCH_SLOTS {
+        if id >= tffa::TOTAL_MATCH_SLOTS {
             return false;
         }
-        if !s.team_lock.armed[id] || s.team_lock.joined[id] {
+        if s.team_lock.grace_start[id] == 0 || s.team_lock.joined[id] {
             return false;
         }
         s.team_lock.joined[id] = true;
+        s.team_lock.grace_start[id] = 0;
         true
     });
     if cancelled {
@@ -646,7 +688,9 @@ pub unsafe extern "C" fn set_team(ent: usize, s: *const c_char) {
     // a team (D-006.10); after the lock is final for the round and the feature
     // is off, the read is not needed.
     let observe_tffa = tffa::enabled();
-    let old_team = if observe_tffa || state::with_state(|s| s.team_lock.grace_running) {
+    let observe_grace =
+        state::with_state(|s| s.team_lock.grace_start.iter().any(|start| *start != 0));
+    let old_team = if observe_tffa || observe_grace {
         client_team(ent)
     } else {
         None
@@ -752,6 +796,7 @@ mod tests {
             s.team_lock.armed[1] = true;
             s.team_lock.armed[2] = true;
             s.team_lock.joined[2] = true;
+            s.team_lock.grace_start[1] = 12_345;
         });
         promote_match(1);
         let (main, one, two) = state::with_state(|s| {
@@ -766,14 +811,16 @@ mod tests {
         assert_eq!(main, TeamCaps { red: 2, blue: 2 });
         assert_eq!(one, TeamCaps::default());
         assert_eq!(two, TeamCaps { red: 3, blue: 3 });
-        let (armed, joined) = state::with_state(|s| {
+        let (armed, joined, grace) = state::with_state(|s| {
             (
                 (s.team_lock.armed[0], s.team_lock.armed[1]),
                 (s.team_lock.joined[0], s.team_lock.joined[1]),
+                (s.team_lock.grace_start[0], s.team_lock.grace_start[1]),
             )
         });
         assert_eq!(armed, (true, false));
         assert_eq!(joined, (false, false));
+        assert_eq!(grace, (12_345, 0));
         // Closing an instance drops its caps; main keeps its own.
         clear_match(2);
         clear_match(tffa::MAIN_MATCH);

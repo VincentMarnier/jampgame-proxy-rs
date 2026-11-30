@@ -10,14 +10,13 @@
   encoding fix for engine addresses, and the netStatus packet-identity
   deviation.
 - `0004-team-lock.md` — Rust-only `proxy_sv_lockTeamsAfterXSecs` (TDM/CTF):
-  reconnect-burst round start, per-instance grace delay (a join cancels the
-  lock), even-roster caps at expiry, `SetTeam` enforcement, and the TDM/CTF
-  scope.
+  reconnect-burst round start, per-instance grace delay with its own start per
+  match (a join cancels the lock), even-roster caps at expiry, `SetTeam`
+  enforcement, and the TDM/CTF scope.
 - `0005-team-size-rules.md` — Rust-only `proxy_sv_teamSizeRules`: per-team-size
   `timelimit`/`fraglimit`/`capturelimit` overrides at round start, nearest
-  smaller size fallback, independent of `proxy_sv_lockTeamsAfterXSecs`; with parallel TFFA it
-  uses the per-match sizes and applies one rule only when every populated match
-  agrees.
+  smaller size fallback, independent of `proxy_sv_lockTeamsAfterXSecs`; with parallel TFFA each
+  match follows the rule for its own size (D-005.6).
 - `0006-parallel-tffa.md` — parallel TFFA matches: per-match score copies,
   per-viewer `scores`/`cs` rewrites, physics isolation via trace
   interception, per-match team chat, per-instance world entities, per-match
@@ -165,7 +164,7 @@
   cvar rename, the legacy spellings kept as registered aliases, the
   canonical-unless-default resolution rule, and why a last-write-wins alias
   cannot be built from the engine's `modificationCount`.
-- `0027-server-demos.md` — server-side demo recording and publication: the recovered `.dm_26` format (protocol 26, 49 demos, fixture, reference-client symbols), the no-fake-client recorder (shadow state, engine `MSG_*` encoders, no `svs.clients`/`svs.snapshotEntities`), `PMF_FOLLOW` and viewer identity, instances/chat/scoreboard, the built-in HTTP server (JSON `/demos`), retention and the accepted guards, the join-time download hint and player-command notice (the intermission link block and the in-game `/demos` command were removed, D-027 §10), and the verification status.
+- `0027-server-demos.md` — server-side demo recording and publication: the recovered `.dm_26` format (protocol 26, 49 demos, fixture, reference-client symbols), the no-fake-client recorder (shadow state, engine `MSG_*` encoders, no `svs.clients`/`svs.snapshotEntities`), `PMF_FOLLOW` and viewer identity, instances/chat/scoreboard (including the per-match timer/limits now mirrored into each TFFA stream), the built-in HTTP server (JSON `/demos`), retention and the accepted guards, the join-time download hint and player-command notice (the intermission link block and the in-game `/demos` command were removed, D-027 §10), and the verification status.
 - `0028-ping-equalize.md` — ping equalisation (`proxy_sv_pingEqualize`): the
   slowest in-game player's `cl->ping` as the target (capped at 0..=250 ms), a
   negative `serverTime` offset composed with the D-015 timeNudge shift so fast

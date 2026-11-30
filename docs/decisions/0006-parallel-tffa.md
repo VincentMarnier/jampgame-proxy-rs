@@ -998,6 +998,8 @@ main slot (0 when main hosts its own).
 - **Labels.** `Finished` carries the identity, so the end-of-match lines name
   the real match (`TFFA 1` for a promoted game) instead of always `main
   (TFFA 0)`; `main (TFFA 0)` remains for main's own game.
+  *(Amended 2026-11-30: every player-facing label is now uniform `TFFA <id>`,
+  so main's own game is `TFFA 0`; "main" is only an implementation detail.)*
 
 Corrected 2026-10-28: the first implementation of this fix (main's roster stored
 in slot 0) restored the players' *teams* but not their *ids* — exactly the user's

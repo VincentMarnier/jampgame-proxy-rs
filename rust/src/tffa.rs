@@ -845,6 +845,11 @@ pub fn reset_round(restart: bool) {
         kept = reset_round_state(&mut s.tffa, keep, max);
         s.tffa.matches[MAIN_MATCH as usize].frag_limit = default_frag;
         s.tffa.matches[MAIN_MATCH as usize].time_limit = default_time;
+        s.tffa.matches[MAIN_MATCH as usize].base_frag_limit = default_frag;
+        s.tffa.matches[MAIN_MATCH as usize].base_time_limit = default_time;
+        // A new round re-seeds main; the per-instance rules re-apply from the
+        // new roster (D-005).
+        s.tffa.matches[MAIN_MATCH as usize].team_rule = None;
         s.tffa.local_restart = 0;
         s.tffa.vote_shown = [VOTE_SHOWN_NONE; MAX_CLIENTS];
         s.tffa.time_shown = [VOTE_SHOWN_NONE; MAX_CLIENTS];
@@ -1651,7 +1656,7 @@ fn timelimit_expired() -> bool {
 }
 
 /// `level.time` in milliseconds (0 when the level block is not located yet).
-fn level_time() -> i32 {
+pub(crate) fn level_time() -> i32 {
     let level = crate::original::level_address();
     if level == 0 {
         return 0;
@@ -1792,11 +1797,25 @@ fn promote_into_main(
     blue: i32,
     members: &[c_int],
 ) {
-    let (frag_limit, time_limit, started_at, vote, intermission_at, inter_ready, inter_ready_since) = {
+    let (
+        frag_limit,
+        time_limit,
+        base_frag_limit,
+        base_time_limit,
+        team_rule,
+        started_at,
+        vote,
+        intermission_at,
+        inter_ready,
+        inter_ready_since,
+    ) = {
         let promoted = &matches[id as usize];
         (
             promoted.frag_limit,
             promoted.time_limit,
+            promoted.base_frag_limit,
+            promoted.base_time_limit,
+            promoted.team_rule,
             promoted.started_at,
             promoted.vote,
             promoted.intermission_at,
@@ -1816,6 +1835,9 @@ fn promote_into_main(
     // promotion is not a new match.
     main.frag_limit = frag_limit;
     main.time_limit = time_limit;
+    main.base_frag_limit = base_frag_limit;
+    main.base_time_limit = base_time_limit;
+    main.team_rule = team_rule;
     main.started_at = started_at;
     main.vote = vote;
     main.intermission_at = intermission_at;
@@ -1828,6 +1850,9 @@ fn promote_into_main(
     promoted.end_queued_at = 0;
     promoted.frag_limit = 0;
     promoted.time_limit = 0;
+    promoted.base_frag_limit = 0;
+    promoted.base_time_limit = 0;
+    promoted.team_rule = None;
     promoted.started_at = 0;
     promoted.vote = state::TffaVote::default();
     promoted.intermission_at = 0;
@@ -1930,15 +1955,12 @@ fn collect_result(
     }
 }
 
-/// Human label for a game's TFFA id in announcements. Main is "main (TFFA 0)"
-/// when it hosts its own game; a created match promoted into the main slot
-/// keeps its own id (D-006.11).
+/// Human label for a game's TFFA id in announcements: always `TFFA <id>`,
+/// including the main slot (`TFFA 0`). Which slot is "main" is an
+/// implementation detail the players never need; a created match promoted into
+/// the main slot keeps its own id (D-006.11).
 fn match_label(identity: u8) -> String {
-    if identity == MAIN_MATCH {
-        "main (TFFA 0)".to_owned()
-    } else {
-        format!("TFFA {identity}")
-    }
+    format!("TFFA {identity}")
 }
 
 /// Whether the shared timelimit is ending the **whole map**: the limit expired
@@ -3306,17 +3328,10 @@ fn render_match_list(
         } else {
             ""
         };
-        if id == MAIN_MATCH {
-            out.push_str(&format!(
-                "\n0 (main): {size} players, {}-{}^7{lock}{limits}{intermission}",
-                m.red, m.blue
-            ));
-        } else {
-            out.push_str(&format!(
-                "\n{id}: {size} players, {}-{}^7{lock}{limits}{intermission}",
-                m.red, m.blue
-            ));
-        }
+        out.push_str(&format!(
+            "\nTFFA {id}: {size} players, {}-{}^7{lock}{limits}{intermission}",
+            m.red, m.blue
+        ));
     }
     out.push('\n');
     out
@@ -3455,9 +3470,13 @@ fn cmd_create(client_num: c_int) {
         m.red = 0;
         m.blue = 0;
         // The new match's own limits (D-032), seeded from the server; its
-        // clock starts with the first playing client.
+        // clock starts with the first playing client. The bases are what the
+        // per-instance team-size rules restore once no rule applies (D-005).
         m.frag_limit = default_frag;
         m.time_limit = default_time;
+        m.base_frag_limit = default_frag;
+        m.base_time_limit = default_time;
+        m.team_rule = None;
         m.started_at = 0;
         m.vote = state::TffaVote::default();
         // A new match in this slot starts with no memory of the match that
@@ -3836,6 +3855,9 @@ fn close_instance_state(
     m.started_at = 0;
     m.frag_limit = 0;
     m.time_limit = 0;
+    m.base_frag_limit = 0;
+    m.base_time_limit = 0;
+    m.team_rule = None;
     m.vote = state::TffaVote::default();
     m.intermission_at = 0;
     m.inter_ready = [false; MAX_CLIENTS];
@@ -4171,7 +4193,7 @@ pub fn on_stock_time_update() {
 /// The `level.time` a viewer's stock timer starts from: the match's own clock
 /// start when it has one, otherwise "now" (the timer reads 0 and the real start
 /// is pushed the frame play begins).
-fn client_time_base(started_at: i32, now: i32) -> i32 {
+pub(crate) fn client_time_base(started_at: i32, now: i32) -> i32 {
     if started_at != 0 {
         started_at
     } else {
@@ -4182,7 +4204,7 @@ fn client_time_base(started_at: i32, now: i32) -> i32 {
 /// The server's `CS_SERVERINFO` with one match's `timelimit`/`fraglimit`
 /// substituted. The stock cgame reads both (and nothing else that changes
 /// per match) from this string in `CG_ParseServerinfo` (`cg_servercmds.c`).
-fn match_serverinfo(info: &[u8], time_limit: i32, frag_limit: i32) -> Vec<u8> {
+pub(crate) fn match_serverinfo(info: &[u8], time_limit: i32, frag_limit: i32) -> Vec<u8> {
     let info = info_set_bytes(info, b"timelimit", time_limit.to_string().as_bytes());
     info_set_bytes(&info, b"fraglimit", frag_limit.to_string().as_bytes())
 }
@@ -4579,6 +4601,48 @@ fn push_time_to_instance(slot: u8) {
             state::with_state(|s| s.tffa.time_shown[viewer as usize] = VOTE_SHOWN_NONE);
         }
     }
+}
+
+/// The chat line a match receives when `proxy_sv_teamSizeRules` changes its
+/// limits (D-005.6). `size` is the applied rule's team size, `None` when no
+/// rule matches any more and the match returned to its creation defaults.
+fn rule_change_message(label: &str, size: Option<i32>, time_limit: i32, frag_limit: i32) -> String {
+    let limit = |value: i32| {
+        if value > 0 {
+            value.to_string()
+        } else {
+            "unlimited".to_owned()
+        }
+    };
+    match size {
+        Some(size) => format!(
+            "^3{label}: size rules updated ({size} vs {size}) - timelimit {}, fraglimit {}.^7",
+            limit(time_limit),
+            limit(frag_limit)
+        ),
+        None => format!(
+            "^3{label}: size rules cleared - timelimit {}, fraglimit {}.^7",
+            limit(time_limit),
+            limit(frag_limit)
+        ),
+    }
+}
+
+/// A match's limits changed outside the rcon/vote paths (the per-instance
+/// team-size rules, D-005.6): tell the people playing or watching it, then
+/// refresh their stock timer/limit values.
+pub(crate) fn on_rule_limits_changed(slot: u8, size: Option<i32>) {
+    let (label, time_limit, frag_limit) = state::with_state(|s| {
+        let m = &s.tffa.matches[slot as usize];
+        (
+            match_label(slot_identity(s.tffa.main_origin, slot)),
+            m.time_limit,
+            m.frag_limit,
+        )
+    });
+    let message = rule_change_message(&label, size, time_limit, frag_limit);
+    push_time_to_instance(slot);
+    instance_print(slot, &message);
 }
 
 /// Re-push every viewer's match timer/limits (a global serverinfo/spawn
@@ -5544,6 +5608,25 @@ mod tests {
         assert_eq!(client_time_base(0, 12_345), 12_345);
         assert_eq!(client_time_base(0, 0), 1);
         assert_eq!(client_time_base(40_000, 900_000), 40_000);
+    }
+
+    /// D-005.6: a rule change tells the match what its limits became; `0`
+    /// reads as "unlimited" like the in-match rcon reply.
+    #[test]
+    fn rule_change_message_names_the_new_limits() {
+        assert_eq!(
+            rule_change_message("TFFA 1", Some(2), 9, 90),
+            "^3TFFA 1: size rules updated (2 vs 2) - timelimit 9, fraglimit 90.^7"
+        );
+        assert_eq!(
+            rule_change_message("TFFA 0", None, 0, 0),
+            "^3TFFA 0: size rules cleared - timelimit unlimited, fraglimit unlimited.^7"
+        );
+        // A rule may set only one field; the other keeps its current value.
+        assert_eq!(
+            rule_change_message("TFFA 2", Some(3), 0, 40),
+            "^3TFFA 2: size rules updated (3 vs 3) - timelimit unlimited, fraglimit 40.^7"
+        );
     }
 
     /// D-032: the per-viewer `CS_SERVERINFO` changes only the two limits the
@@ -7124,16 +7207,16 @@ mod tests {
 
         let out = render_match_list(8, MAIN_MATCH, &matches, &table, &connected);
         assert!(
-            out.contains("\n1: 0 players, 0-0^7 ^3[password]^7"),
+            out.contains("\nTFFA 1: 0 players, 0-0^7 ^3[password]^7"),
             "{out}"
         );
-        assert!(!out.contains("0 (main): 0 players, 0-0^7 ^3[password]^7"));
+        assert!(!out.contains("TFFA 0: 0 players, 0-0^7 ^3[password]^7"));
 
         // After a promotion identity 1 plays in the main slot: the main line
         // carries its lock.
         let out = render_match_list(8, 1, &matches, &table, &connected);
         assert!(
-            out.contains("0 (main): 0 players, 0-0^7 ^3[password]^7"),
+            out.contains("TFFA 0: 0 players, 0-0^7 ^3[password]^7"),
             "{out}"
         );
     }
@@ -7332,12 +7415,12 @@ mod tests {
         connected[4] = true;
 
         let out = render_match_list(8, MAIN_MATCH, &matches, &table, &connected);
-        assert!(out.contains("0 (main): 3 players, 5-3"), "{out}");
+        assert!(out.contains("TFFA 0: 3 players, 5-3"), "{out}");
         assert!(
-            !out.contains("0 (main): 32 players"),
+            !out.contains("TFFA 0: 32 players"),
             "free slots must not count as main players: {out}"
         );
-        assert!(out.contains("\n1: 2 players, 2-1"), "{out}");
+        assert!(out.contains("\nTFFA 1: 2 players, 2-1"), "{out}");
         assert_eq!(counted_match_size(MAIN_MATCH, &table, &connected), 3);
         assert_eq!(counted_match_size(1, &table, &connected), 2);
 
@@ -7348,7 +7431,7 @@ mod tests {
             *c = true;
         }
         let out = render_match_list(8, MAIN_MATCH, &matches, &table, &connected);
-        assert!(out.contains("0 (main): 3 players"), "{out}");
+        assert!(out.contains("TFFA 0: 3 players"), "{out}");
     }
 
     #[test]

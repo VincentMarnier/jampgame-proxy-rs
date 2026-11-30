@@ -140,14 +140,10 @@ pub fn decide(last: Option<Rule>, rules: &[Rule], red: i32, blue: i32) -> Action
 /// Decide for a set of parallel TFFA matches: every populated match must be
 /// `N vs N` for the same `N`.
 ///
-/// Matches with no playing clients (`0 vs 0`, e.g. an empty main while the
-/// players are in a created match, or a match left spectating only) are
-/// ignored. A populated match that is uneven, or matches of different sizes,
-/// keep the previous state: the shared `timelimit`/`fraglimit`/`capturelimit`
-/// have no single size to follow, and changing them on every roster wobble
-/// would flap. Once the sizes agree, the rule for that size applies (nearest
-/// smaller defined size, restore below the smallest), exactly like the
-/// whole-server roster.
+/// No longer used by the feature: D-005 now applies a rule per match from that
+/// match's own roster (D-032 made the limits per match). Kept with its tests as
+/// the record of the pre-D-032 "all matches agree" rule.
+#[allow(dead_code)]
 pub fn decide_matches(last: Option<Rule>, rules: &[Rule], matches: &[(i32, i32)]) -> Action {
     let mut size: Option<i32> = None;
     for &(red, blue) in matches {
@@ -179,12 +175,11 @@ fn decide_size(last: Option<Rule>, rules: &[Rule], team_size: i32) -> Action {
     }
 }
 
-/// The roster the per-frame reconciler reads: one whole-server pair, or one
-/// pair per TFFA match slot (index = match id).
+/// The roster the whole-server reconciler reads (TFFA applies per match now,
+/// so only the global path uses it).
 #[derive(Debug, Clone, Copy)]
 enum Roster {
     Global { red: i32, blue: i32 },
-    Matches([(i32, i32); tffa::TOTAL_MATCH_SLOTS]),
 }
 
 impl Roster {
@@ -193,58 +188,40 @@ impl Roster {
     fn describe(&self) -> String {
         match self {
             Roster::Global { red, blue } => format!("{red} vs {blue}"),
-            Roster::Matches(counts) => {
-                let populated: Vec<String> = counts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, count)| count.0 != 0 || count.1 != 0)
-                    .map(|(id, &(red, blue))| {
-                        if id == tffa::MAIN_MATCH as usize {
-                            format!("main {red} vs {blue}")
-                        } else {
-                            format!("#{id} {red} vs {blue}")
-                        }
-                    })
-                    .collect();
-                format!("tffa [{}]", populated.join(", "))
-            }
         }
     }
 }
 
 /// Reconcile the per-team-size rules with the roster of the current frame.
 ///
-/// Called every `GAME_RUN_FRAME` (independently of the team lock): computes the
-/// roster (the whole server, or every TFFA match), resolves the effective rule,
-/// and applies the rule, restores the server limits, or does nothing when
-/// neither changed.
+/// TFFA mode applies a rule to **each match** from that match's own roster
+/// (D-032 made the limits per match); every other mode keeps the original
+/// whole-server behaviour.
 pub fn on_run_frame() {
-    let value = cvar_value();
-    let rules = parse(&value);
-    let last = state::with_state(|s| s.last_team_rule);
-    let (action, roster) = if tffa::enabled() {
-        let counts = tffa::match_team_counts();
-        (
-            decide_matches(last, &rules, &counts),
-            Roster::Matches(counts),
-        )
+    let rules = parse(&cvar_value());
+    if tffa::enabled() {
+        on_run_frame_instances(&rules);
     } else {
-        let (red, blue) = (
-            teamlock::team_count(TEAM_RED),
-            teamlock::team_count(TEAM_BLUE),
-        );
-        (
-            decide(last, &rules, red, blue),
-            Roster::Global { red, blue },
-        )
-    };
+        on_run_frame_global(&rules);
+    }
+}
+
+/// Whole-server mode (instancing off, or a gametype that is not GT_TEAM): the
+/// rule writes the shared server cvars.
+fn on_run_frame_global(rules: &[Rule]) {
+    let (red, blue) = (
+        teamlock::team_count(TEAM_RED),
+        teamlock::team_count(TEAM_BLUE),
+    );
+    let last = state::with_state(|s| s.last_team_rule);
+    let action = decide(last, rules, red, blue);
     match action {
         Action::None => {}
         Action::Apply(rule) => {
             capture_base_limits();
             eprintln!(
                 "----- proxy-rs: rules apply {} size={} time={:?} frag={:?} capture={:?}",
-                roster.describe(),
+                Roster::Global { red, blue }.describe(),
                 rule.size,
                 rule.time_limit,
                 rule.frag_limit,
@@ -259,7 +236,7 @@ pub fn on_run_frame() {
             let base = restore_base_limits();
             eprintln!(
                 "----- proxy-rs: rules restore {} -> {base:?}",
-                roster.describe()
+                Roster::Global { red, blue }.describe()
             );
             // Clear both the applied rule and the captured base: the next
             // Apply must re-capture the (possibly admin-changed) server limits
@@ -269,6 +246,86 @@ pub fn on_run_frame() {
                 s.base_limits = None;
             });
         }
+    }
+}
+
+/// What the per-match reconciler does with one match this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchAction {
+    /// Write this rule into the match's own limits.
+    Apply(Rule),
+    /// No rule matches any more: return to the match's creation defaults.
+    Restore,
+    /// Leave the match alone (no rule yet, or the effective rule is unchanged).
+    None,
+}
+
+/// Decide for one match from its own roster. Pure so the per-instance rule is
+/// unit-tested without the engine.
+///
+/// Only an even, populated roster is considered (`red == blue >= 1`), like the
+/// whole-server path. The decision changes only when the selected rule differs
+/// from `last`, so an in-match `rcon`/`callvote` limit survives a stable roster;
+/// below every defined size a previously applied rule is restored.
+fn decide_match(last: Option<Rule>, rules: &[Rule], red: i32, blue: i32) -> MatchAction {
+    if red < 1 || red != blue {
+        return MatchAction::None;
+    }
+    match select(rules, red) {
+        Some(rule) if last != Some(rule) => MatchAction::Apply(rule),
+        Some(_) => MatchAction::None,
+        None if last.is_some() => MatchAction::Restore,
+        None => MatchAction::None,
+    }
+}
+
+/// TFFA mode: each active match with an even, populated roster follows the
+/// rule selected for its own team size. A rule is applied only when the match's
+/// effective rule changes, so an in-match `rcon`/`callvote` limit survives a
+/// stable roster; dropping below every rule restores the match's creation
+/// defaults. Nothing global is written (the map keeps the administrator's own
+/// `timelimit`/`fraglimit`; D-005/D-032).
+fn on_run_frame_instances(rules: &[Rule]) {
+    let counts = tffa::match_team_counts();
+    let mut applied: Vec<(u8, Rule, i32, i32)> = Vec::new();
+    let mut restored: Vec<u8> = Vec::new();
+    state::with_state(|s| {
+        for (id, m) in s.tffa.matches.iter_mut().enumerate() {
+            if !m.active {
+                continue;
+            }
+            let (red, blue) = counts[id];
+            match decide_match(m.team_rule, rules, red, blue) {
+                MatchAction::Apply(rule) => {
+                    if let Some(time) = rule.time_limit {
+                        m.time_limit = time;
+                    }
+                    if let Some(frag) = rule.frag_limit {
+                        m.frag_limit = frag;
+                    }
+                    m.team_rule = Some(rule);
+                    applied.push((id as u8, rule, red, blue));
+                }
+                MatchAction::Restore => {
+                    m.time_limit = m.base_time_limit;
+                    m.frag_limit = m.base_frag_limit;
+                    m.team_rule = None;
+                    restored.push(id as u8);
+                }
+                MatchAction::None => {}
+            }
+        }
+    });
+    for (id, rule, red, blue) in applied {
+        eprintln!(
+            "----- proxy-rs: rules match {id} ({red} vs {blue}) size={} time={:?} frag={:?}",
+            rule.size, rule.time_limit, rule.frag_limit
+        );
+        tffa::on_rule_limits_changed(id, Some(red));
+    }
+    for id in restored {
+        eprintln!("----- proxy-rs: rules match {id} restored to its own limits");
+        tffa::on_rule_limits_changed(id, None);
     }
 }
 
@@ -509,6 +566,29 @@ mod tests {
             Action::Apply(rule1.unwrap()),
             "an explicit 1 vs 1 rule must apply"
         );
+    }
+
+    #[test]
+    fn per_match_decision_follows_its_own_roster() {
+        let rules = parse("2:20:30:5,3:15:40:0");
+        let rule2 = select(&rules, 2).unwrap();
+        let rule3 = select(&rules, 3).unwrap();
+        // Same rules, different matches: each follows its own size (D-005.6).
+        assert_eq!(decide_match(None, &rules, 2, 2), MatchAction::Apply(rule2));
+        assert_eq!(decide_match(None, &rules, 3, 3), MatchAction::Apply(rule3));
+        // A stable roster writes nothing, so an in-match rcon/vote survives.
+        assert_eq!(decide_match(Some(rule2), &rules, 2, 2), MatchAction::None);
+        // 4 vs 4 falls back to the 3 vs 3 rule, already in force.
+        assert_eq!(decide_match(Some(rule3), &rules, 4, 4), MatchAction::None);
+        // Below every rule the match returns to its creation defaults.
+        assert_eq!(
+            decide_match(Some(rule2), &rules, 1, 1),
+            MatchAction::Restore
+        );
+        assert_eq!(decide_match(None, &rules, 1, 1), MatchAction::None);
+        // Uneven and empty rosters keep whatever is in force.
+        assert_eq!(decide_match(Some(rule2), &rules, 2, 3), MatchAction::None);
+        assert_eq!(decide_match(Some(rule2), &rules, 0, 0), MatchAction::None);
     }
 
     #[test]

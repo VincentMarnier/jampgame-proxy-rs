@@ -216,7 +216,9 @@ def match_counts(text):
     """`{id: (players, red, blue)}` from one `tffa_list` reply."""
     counts = {}
     for line in text.splitlines():
-        match = re.match(r"(\d+)(?: \(main\))?: (\d+) players, (-?\d+)-(-?\d+)", line)
+        match = re.match(
+            r"(?:TFFA )?(\d+)(?: \(main\))?: (\d+) players, (-?\d+)-(-?\d+)", line
+        )
         if match:
             counts[int(match.group(1))] = (
                 int(match.group(2)),

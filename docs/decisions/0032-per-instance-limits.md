@@ -58,9 +58,10 @@ rule the user chose.
 
 The server `timelimit` keeps its old role as the global **map ceiling**
 (`timelimit_expired`, `map_ends_at_timelimit`, `finish_map_keeping_matches`);
-a per-match clock expiry only ends that match. `proxy_sv_teamSizeRules` still
-writes the global `fraglimit`/`timelimit`: it now seeds new matches and the map
-ceiling, not the limits of matches already running.
+a per-match clock expiry only ends that match. `proxy_sv_teamSizeRules` applies
+its rules **per match** in TFFA mode (D-005.6): it writes a match's
+`time_limit`/`frag_limit` from that match's own roster and never touches the
+global cvars, so it neither seeds new matches nor changes the map ceiling.
 
 ### D-032.2 — In-instance `rcon` is attributed to the sender's match
 
@@ -178,9 +179,9 @@ the timer is unaffected.
 - `0/0` on the server console plus `rcon`/`callvote` inside each match gives the
   requested rotation: the map never ends on time, each match ends on its own
   clock/tally, and the map keeps running.
-- `proxy_sv_teamSizeRules` no longer retunes a running match's limits in TFFA
-  mode; it seeds new matches (and the global map ceiling). An operator who
-  wants older behaviour should set the limits per match.
+- `proxy_sv_teamSizeRules` follows each match in TFFA mode (D-005.6): it writes
+  a match's own limits from that match's roster and leaves the global cvars and
+  the map ceiling alone. With instancing off it keeps the whole-server behaviour.
 - `rcon map_restart` from an in-game admin is now the local restart; a real map
   restart is the server console's (or `rcon map <current>`). This is the
   requested "only the targeted TFFA" semantics.
